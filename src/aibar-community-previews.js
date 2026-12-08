@@ -2,10 +2,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import imageSize from 'image-size';
 import { sync as writeFileSyncAtomic } from 'write-file-atomic';
 
 import { getCommunityDb, getCommunityRoot } from './aibar-community-db.js';
 import { Jimp } from './jimp.js';
+
+const MAX_PREVIEW_DIMENSION = 8192;
+const MAX_PREVIEW_PIXELS = 25_000_000;
 
 const PREVIEW_WIDTH = 384;
 const PREVIEW_HEIGHT = 512;
@@ -79,7 +83,12 @@ function scheduleGeneration(task) {
 }
 
 async function generatePreview(sourcePath, previewPath) {
-    const image = await Jimp.read(fs.readFileSync(sourcePath));
+    const raw = await fs.promises.readFile(sourcePath);
+    const dims = imageSize(raw);
+    if (!dims?.width || !dims?.height || dims.width > MAX_PREVIEW_DIMENSION || dims.height > MAX_PREVIEW_DIMENSION || (dims.width * dims.height) > MAX_PREVIEW_PIXELS) {
+        throw new Error('Community cover dimensions exceed safe decoding limits');
+    }
+    const image = await Jimp.read(raw);
     image.cover({ w: PREVIEW_WIDTH, h: PREVIEW_HEIGHT });
     const buffer = await image.getBuffer(PREVIEW_MIME, { quality: PREVIEW_QUALITY });
     fs.mkdirSync(path.dirname(previewPath), { recursive: true, mode: 0o750 });

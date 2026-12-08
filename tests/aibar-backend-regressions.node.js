@@ -3154,4 +3154,148 @@ test('AIBAR covers are sharp, metadata-free, cached, and isolated per account', 
     const corrupt = await invokeRoute(handler, {}, undefined, { userDirectories, query });
     assert.equal(corrupt.status, 500);
     assert.equal(corrupt.body, null);
+
+    // Versioned cover requests enable private long-lived browser caching while unversioned stays no-cache.
+    fs.writeFileSync(source, png);
+    await ensureCharacterCover(userDirectories, 'cover.png');
+    const versioned = await invokeRoute(handler, {}, undefined, {
+        userDirectories,
+        query: { ...query, v: '2026-12-08' },
+    });
+    assert.equal(versioned.headers['cache-control'], 'private, max-age=86400, stale-while-revalidate=604800');
+});
+
+test('public bootstrap combines CSRF token, registration policy, and active user in one GET roundtrip', async () => {
+    const bootstrapHandler = getGetRouteHandler(publicModule.router, '/bootstrap');
+    const makeRes = () => {
+        const headers = {};
+        let body = null;
+        let status = 200;
+        return {
+            get headers() { return headers; },
+            get body() { return body; },
+            get statusCode() { return status; },
+            setHeader(name, value) { headers[name.toLowerCase()] = value; },
+            status(code) { status = code; return this; },
+            sendStatus(code) { status = code; return this; },
+            json(payload) { body = payload; return this; },
+        };
+    };
+
+    const anonRes = makeRes();
+    await bootstrapHandler({ generateCsrfToken: () => 'csrf-anon' }, anonRes);
+    assert.equal(anonRes.headers['cache-control'], 'no-store');
+    assert.deepEqual(anonRes.body, {
+        token: 'csrf-anon',
+        registrationEnabled: true,
+        user: null,
+    });
+
+    const authRes = makeRes();
+    await bootstrapHandler(
+        {
+            generateCsrfToken: () => 'csrf-auth',
+            user: {
+                profile: {
+                    handle: 'player-one',
+                    name: 'Player One',
+                    admin: false,
+                    created: 123456,
+                    password: 'secret-hash-must-not-leak',
+                },
+            },
+        },
+        authRes,
+    );
+    assert.equal(authRes.body.token, 'csrf-auth');
+    assert.equal(authRes.body.registrationEnabled, true);
+    assert.equal(authRes.body.user.handle, 'player-one');
+    assert.equal(authRes.body.user.name, 'Player One');
+    assert.equal(authRes.body.user.admin, false);
+    assert.equal(authRes.body.user.password, true);
+    assert.equal(typeof authRes.body.user.avatar, 'string');
+    assert.equal(authRes.body.user.created, 123456);
+});
+
+test('passwordChangeGuard blocks cross-account password modification and empty/oversized passwords for non-admins', async () => {
+    const { passwordChangeGuard } = await import('../src/aibar-guards.js');
+    const runGuard = (profile, body, method = 'POST') => {
+        let nextCalls = 0;
+        let status = 200;
+        let payload = null;
+        passwordChangeGuard(
+            { method, user: { profile }, body },
+            {
+                status(code) { status = code; return this; },
+                json(value) { payload = value; return this; },
+            },
+            () => { nextCalls += 1; },
+        );
+        return { nextCalls, status, payload };
+    };
+
+    const blocked = runGuard({ handle: 'alice', admin: false }, { handle: 'bob', newPassword: 'valid-password-123' });
+    assert.equal(blocked.status, 403);
+    assert.equal(blocked.nextCalls, 0);
+
+    const emptyBlocked = runGuard({ handle: 'alice', admin: false }, { handle: 'alice', newPassword: '' });
+    assert.equal(emptyBlocked.status, 400);
+    assert.equal(emptyBlocked.nextCalls, 0);
+
+    const selfChange = runGuard({ handle: 'alice', admin: false }, { handle: 'alice', newPassword: 'valid-password-123' });
+    assert.equal(selfChange.nextCalls, 1);
+
+    const adminChange = runGuard({ handle: 'root-admin', admin: true }, { handle: 'bob', newPassword: '' });
+    assert.equal(adminChange.nextCalls, 1);
+});
+
+test('summarizeCapture accounts for reasoning text, Claude cache tokens, and Gemini thought tokens', () => {
+    const reasoningFallback = summarizeCapture({
+        body: {
+            choices: [{
+                message: {
+                    content: 'abcd',
+                    reasoning_content: '0123456789abcdef',
+                },
+            }],
+        },
+        chunks: [],
+        statusCode: 200,
+    }, 10);
+    assert.equal(reasoningFallback.hasContent, true);
+    assert.equal(reasoningFallback.outputTokens, 5);
+
+    const claudeStreamUsage = summarizeCapture({
+        body: null,
+        chunks: [
+            Buffer.from([
+                'data: {"type":"message_start","message":{"usage":{"input_tokens":20,"cache_creation_input_tokens":30,"cache_read_input_tokens":50,"output_tokens":1}}}',
+                '',
+                'data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm"}}',
+                '',
+                'data: {"type":"message_delta","usage":{"output_tokens":42}}',
+                '',
+            ].join('\n')),
+        ],
+        statusCode: 200,
+    }, 5);
+    assert.equal(claudeStreamUsage.usageReported, true);
+    assert.equal(claudeStreamUsage.inputTokens, 100);
+    assert.equal(claudeStreamUsage.outputTokens, 42);
+    assert.equal(claudeStreamUsage.hasContent, true);
+
+    const geminiThoughts = summarizeCapture({
+        body: {
+            choices: [{ message: { content: 'answer' } }],
+            usageMetadata: {
+                promptTokenCount: 12,
+                candidatesTokenCount: 8,
+                thoughtsTokenCount: 25,
+            },
+        },
+        chunks: [],
+        statusCode: 200,
+    }, 5);
+    assert.equal(geminiThoughts.inputTokens, 12);
+    assert.equal(geminiThoughts.outputTokens, 33);
 });

@@ -190,6 +190,11 @@ if (!cliArgs.disableCsrf) {
         size: 32,
     });
 
+    app.use((req, _res, next) => {
+        req.generateCsrfToken = () => csrfSyncProtection.generateToken(req);
+        next();
+    });
+
     app.get('/csrf-token', (req, res) => {
         res.json({
             'token': csrfSyncProtection.generateToken(req),
@@ -203,6 +208,10 @@ if (!cliArgs.disableCsrf) {
     app.use(csrfSyncProtection.csrfSynchronisedProtection);
 } else {
     console.warn('\nCSRF protection is disabled. This will make your server vulnerable to CSRF attacks.\n');
+    app.use((req, _res, next) => {
+        req.generateCsrfToken = () => 'disabled';
+        next();
+    });
     app.get('/csrf-token', (req, res) => {
         res.json({
             'token': 'disabled',
@@ -303,7 +312,28 @@ if (cliArgs.enableCorsProxy) {
 
 // File uploads
 const uploadsPath = path.join(cliArgs.dataRoot, UPLOADS_DIRECTORY);
-app.use(multer({ dest: uploadsPath, limits: { fieldSize: 500 * 1024 * 1024 } }).single('avatar'));
+app.use(multer({
+    dest: uploadsPath,
+    limits: {
+        fileSize: 64 * 1024 * 1024,
+        files: 1,
+        fieldSize: 16 * 1024 * 1024,
+    },
+}).single('avatar'));
+app.use((req, res, next) => {
+    const uploadedPath = req.file?.path;
+    if (uploadedPath) {
+        let cleaned = false;
+        const cleanup = () => {
+            if (cleaned) return;
+            cleaned = true;
+            fs.promises.rm(uploadedPath, { force: true }).catch(() => {});
+        };
+        res.once('finish', cleanup);
+        res.once('close', cleanup);
+    }
+    next();
+});
 app.use(multerMonkeyPatch);
 
 app.get('/version', async function (_, response) {

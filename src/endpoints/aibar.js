@@ -11,6 +11,7 @@ import { readSettingsFile } from '../aibar-settings.js';
 import { publicError, publicErrorStatus } from '../aibar-errors.js';
 import { createUserRateLimiter } from '../aibar-rate-limit.js';
 import { SETTINGS_FILE } from '../constants.js';
+import { requireAdminMiddleware } from '../users.js';
 import { triggerAutoSave } from './settings.js';
 
 export const router = express.Router();
@@ -145,7 +146,7 @@ function getStoriesDirectory(request) {
 const discordImportFetchLimiter = createUserRateLimiter({ points: 10, duration: 60, message: 'Discord 附件下载过于频繁，请稍后再试' });
 const imageSaveLimiter = createUserRateLimiter({ points: 30, duration: 60, message: '图片保存过于频繁，请稍后再试' });
 
-router.post('/discord-import/fetch', discordImportFetchLimiter, async (request, response) => {
+router.post('/discord-import/fetch', discordImportFetchLimiter, requireAdminMiddleware, async (request, response) => {
     response.set('Cache-Control', 'no-store');
     try {
         const attachment = await fetchDiscordAttachment(request.body?.url);
@@ -223,8 +224,12 @@ function optionalString(input, existing, key, maximumLength) {
 
 function normalizeCoverImage(input, existing) {
     const value = String(optionalRawValue(input, existing, 'coverImage') || '').trim();
+    if (!value) return '';
     if (value.length > STORY_COVER_IMAGE_MAX_LENGTH) {
         throw new AibarImageError('Story cover image exceeds the 20 MB limit', 413);
+    }
+    if (!value.startsWith('data:image/') && !(value.startsWith('/') && !value.startsWith('//') && !value.includes('\\'))) {
+        throw new AibarImageError('Story cover image must be a local asset path or data:image URL', 400);
     }
     return value;
 }
@@ -260,6 +265,26 @@ function normalizeStory(input, existing = {}) {
         createdAt: String(existing.createdAt || input.createdAt || now).slice(0, STORY_TIMESTAMP_MAX_LENGTH),
         updatedAt: now,
     };
+}
+
+const storySummaryCache = new Map();
+const STORY_SUMMARY_CACHE_MAX = 1024;
+
+function readCachedStorySummary(filePath, stat, fallbackId) {
+    const cached = storySummaryCache.get(filePath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        return { ...cached.story };
+    }
+    const story = readStoryFile(filePath, fallbackId);
+    if (String(story.coverImage || '').length > STORY_LIST_COVER_IMAGE_MAX_LENGTH) {
+        story.coverImage = '';
+    }
+    if (storySummaryCache.size >= STORY_SUMMARY_CACHE_MAX) {
+        const oldestKey = storySummaryCache.keys().next().value;
+        if (oldestKey) storySummaryCache.delete(oldestKey);
+    }
+    storySummaryCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, story });
+    return { ...story };
 }
 
 function readStoryFile(filePath, fallbackId = '') {
@@ -346,27 +371,27 @@ router.post('/stories/list', (request, response) => {
             .filter(file => file.endsWith('.json'))
             .map((file) => {
                 try {
-                    return { file, mtimeMs: fs.statSync(path.join(directory, file)).mtimeMs };
+                    const stat = fs.statSync(path.join(directory, file));
+                    return { file, stat, mtimeMs: stat.mtimeMs };
                 } catch {
                     return null;
                 }
             })
             .filter(Boolean)
             .sort((a, b) => b.mtimeMs - a.mtimeMs)
-            .slice(0, STORY_LIST_MAX_STORIES)
-            .map(entry => entry.file);
+            .slice(0, STORY_LIST_MAX_STORIES);
         const stories = [];
 
-        for (const file of files) {
+        for (const entry of files) {
             try {
-                const story = readStoryFile(path.join(directory, file), path.basename(file, '.json'));
-                // 超长封面（内联 data URL）不进列表响应，SPA 会自动回退到占位图。
-                if (String(story.coverImage || '').length > STORY_LIST_COVER_IMAGE_MAX_LENGTH) {
-                    story.coverImage = '';
-                }
+                const story = readCachedStorySummary(
+                    path.join(directory, entry.file),
+                    entry.stat,
+                    path.basename(entry.file, '.json'),
+                );
                 stories.push(story);
             } catch (error) {
-                console.warn(`Failed to read AIBAR story ${file}:`, error);
+                console.warn(`Failed to read AIBAR story ${entry.file}:`, error);
             }
         }
 
@@ -413,6 +438,7 @@ router.post('/stories/save', (request, response) => {
             }
         }
         writeFileSyncAtomic(filePath, JSON.stringify(story, null, 4), 'utf8');
+        storySummaryCache.delete(filePath);
         return response.send(story);
     } catch (error) {
         console.error(error);
@@ -427,6 +453,7 @@ router.post('/stories/delete', (request, response) => {
             return response.status(404).send('Story not found');
         }
         fs.unlinkSync(filePath);
+        storySummaryCache.delete(filePath);
         return response.sendStatus(200);
     } catch (error) {
         console.error(error);
@@ -462,9 +489,18 @@ router.post('/images/save', imageSaveLimiter, (request, response) => {
         if (existingImages.length >= USER_IMAGE_MAX_COUNT && !existingImages.some(image => image.id === id)) {
             return response.status(400).send(`图片数量已达到 ${USER_IMAGE_MAX_COUNT} 张上限，请先删除旧图片`);
         }
+        const previousImage = existingImages.find(image => image.id === id);
         const fileName = `${id}.${format}`;
         const { filePath } = getImageFilePath(request, fileName);
         writeFileSyncAtomic(filePath, buffer);
+        if (previousImage?.fileName && previousImage.fileName !== fileName) {
+            try {
+                const { filePath: oldPath } = getImageFilePath(request, previousImage.fileName);
+                if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+            } catch {
+                // Ignore cleanup failure for stale format files.
+            }
+        }
 
         const now = new Date().toISOString();
         const asset = {

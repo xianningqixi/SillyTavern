@@ -1,8 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import imageSize from 'image-size';
 import { sync as writeFileAtomic } from 'write-file-atomic';
 import { Jimp } from './jimp.js';
+
+const MAX_COVER_DIMENSION = 8192;
+const MAX_COVER_PIXELS = 25_000_000;
 
 const jobs = new Map();
 const queue = [];
@@ -44,7 +48,12 @@ export async function ensureCharacterCover(directories, file) {
 
     const job = new Promise((resolve, reject) => {
         queue.push({ resolve, reject, task: async () => {
-            const image = await Jimp.read(fs.readFileSync(source));
+            const raw = await fs.promises.readFile(source);
+            const dims = imageSize(raw);
+            if (!dims?.width || !dims?.height || dims.width > MAX_COVER_DIMENSION || dims.height > MAX_COVER_DIMENSION || (dims.width * dims.height) > MAX_COVER_PIXELS) {
+                throw new Error('Character image dimensions exceed safe decoding limits');
+            }
+            const image = await Jimp.read(raw);
             image.cover({ w: 512, h: 512 });
             const buffer = await image.getBuffer('image/webp', { quality: 85 });
             fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o750 });

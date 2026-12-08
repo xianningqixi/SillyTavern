@@ -56,13 +56,15 @@ function extractChunks(image) {
  * @param {Uint8Array} data chunk data
  * @returns {{ keyword: string, text: string } | null}
  */
+const MAX_PNG_TEXT_INFLATE_BYTES = 16 * 1024 * 1024;
+
 function decodeZtxtChunk(data) {
     const buffer = Buffer.from(data);
     const separator = buffer.indexOf(0);
     if (separator < 1 || separator + 2 > buffer.length) return null;
     try {
         const keyword = buffer.toString('latin1', 0, separator);
-        const text = zlib.inflateSync(buffer.subarray(separator + 2)).toString('latin1');
+        const text = zlib.inflateSync(buffer.subarray(separator + 2), { maxOutputLength: MAX_PNG_TEXT_INFLATE_BYTES }).toString('latin1');
         return { keyword, text };
     } catch {
         return null;
@@ -87,7 +89,7 @@ function decodeItxtChunk(data) {
         const keyword = buffer.toString('latin1', 0, keywordEnd);
         const payload = buffer.subarray(translatedEnd + 1);
         const text = compressed
-            ? zlib.inflateSync(payload).toString('utf8')
+            ? zlib.inflateSync(payload, { maxOutputLength: MAX_PNG_TEXT_INFLATE_BYTES }).toString('utf8')
             : payload.toString('utf8');
         return { keyword, text };
     } catch {

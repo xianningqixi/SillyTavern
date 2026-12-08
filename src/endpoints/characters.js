@@ -344,21 +344,46 @@ async function tryReadImage(imgPath, crop) {
  * @param  {string} charDir The directory where the chats are stored.
  * @return { {chatSize: number, dateLastChat: number} }         The total chat size.
  */
+const chatSizeCache = new Map();
+const CHAT_SIZE_CACHE_MAX = 2048;
+
 const calculateChatSize = (charDir) => {
+    let dirStat;
+    try {
+        dirStat = fs.statSync(charDir);
+    } catch {
+        chatSizeCache.delete(charDir);
+        return { chatSize: 0, dateLastChat: 0 };
+    }
+    if (!dirStat.isDirectory()) {
+        return { chatSize: 0, dateLastChat: 0 };
+    }
+
+    const cached = chatSizeCache.get(charDir);
+    if (cached && cached.dirMtimeMs === dirStat.mtimeMs) {
+        return { chatSize: cached.chatSize, dateLastChat: cached.dateLastChat };
+    }
+
     let chatSize = 0;
     let dateLastChat = 0;
-
-    if (fs.existsSync(charDir)) {
-        const chats = fs.readdirSync(charDir);
-        if (Array.isArray(chats) && chats.length) {
-            for (const chat of chats) {
+    const chats = fs.readdirSync(charDir);
+    if (Array.isArray(chats) && chats.length) {
+        for (const chat of chats) {
+            try {
                 const chatStat = fs.statSync(path.join(charDir, chat));
                 chatSize += chatStat.size;
                 dateLastChat = Math.max(dateLastChat, chatStat.mtimeMs);
+            } catch {
+                // Ignore concurrently removed temporary files.
             }
         }
     }
 
+    if (chatSizeCache.size >= CHAT_SIZE_CACHE_MAX) {
+        const oldestKey = chatSizeCache.keys().next().value;
+        if (oldestKey) chatSizeCache.delete(oldestKey);
+    }
+    chatSizeCache.set(charDir, { dirMtimeMs: dirStat.mtimeMs, chatSize, dateLastChat });
     return { chatSize, dateLastChat };
 };
 

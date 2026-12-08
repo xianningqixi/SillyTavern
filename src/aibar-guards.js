@@ -11,11 +11,20 @@ import { legacyProviderGuard, sharedModelGuard } from './endpoints/aibar-models.
  * 上游新增 provider 路由时，在 AIBAR_LEGACY_PROVIDER_ROUTES 里补一条即可。
  */
 export const AIBAR_LEGACY_PROVIDER_ROUTES = Object.freeze([
+    '/api/openai',
+    '/api/google',
+    '/api/anthropic',
     '/api/novelai',
     '/api/sd',
     '/api/horde',
+    '/api/vector',
     '/api/translate',
+    '/api/extra/classify',
+    '/api/extra/caption',
     '/api/search',
+    '/api/extensions',
+    '/api/assets',
+    '/api/data-maid',
     '/api/backends/text-completions',
     '/api/openrouter',
     '/api/nanogpt',
@@ -27,15 +36,38 @@ export const AIBAR_LEGACY_PROVIDER_ROUTES = Object.freeze([
 ]);
 
 /**
+ * Prevents non-admin users from clearing their account password or submitting
+ * oversized passwords that stall synchronous scrypt hashing.
+ * @type {import('express').RequestHandler}
+ */
+export function passwordChangeGuard(request, response, next) {
+    if (request.method !== 'POST' || request.user?.profile?.admin) return next();
+    const targetHandle = typeof request.body?.handle === 'string' ? request.body.handle.trim() : '';
+    if (targetHandle && targetHandle !== request.user?.profile?.handle) {
+        return response.status(403).json({ error: '不能修改其他账号的密码' });
+    }
+    const nextPassword = request.body?.newPassword;
+    if (typeof nextPassword !== 'string' || nextPassword.length < 8 || nextPassword.length > 128) {
+        return response.status(400).json({ error: '新密码长度需在 8 至 128 位之间' });
+    }
+    return next();
+}
+
+/**
  * @param {import('express').Express} app The Express app to use
  */
 export function applyAibarProviderGuards(app) {
     // 密钥管理只允许管理员使用：普通用户走共享模型，不需要接触任何 API Key。
     app.use('/api/secrets', requireAdminMiddleware);
+    app.use('/api/users/change-password', passwordChangeGuard);
+    // 阻断普通用户经上游子路由发起任意外部/本地 SSRF 请求，同时保留 /st-compat 所需的本地分词与预设读取。
+    app.use('/api/tokenizers/remote', legacyProviderGuard);
+    app.use('/api/content/importURL', legacyProviderGuard);
+    app.use('/api/content/importUUID', legacyProviderGuard);
     // 普通用户不允许直连各 provider 路由，避免绕过共享模型的凭据与计费。
     for (const route of AIBAR_LEGACY_PROVIDER_ROUTES) {
         app.use(route, legacyProviderGuard);
     }
-    // 普通用户的 /generate、/status 必须走 /api/aibar/models/*，由服务端选择凭据并计费。
+    // 普通用户的 /generate、/status 等必须走 /api/aibar/models/*，仅保留 /process 提示词后处理。
     app.use('/api/backends/chat-completions', sharedModelGuard);
 }

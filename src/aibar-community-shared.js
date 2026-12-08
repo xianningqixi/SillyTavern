@@ -176,27 +176,16 @@ export function workStats(row, userHandle, isAdmin = false, enrichment = null) {
     };
 }
 
+// 采用命中覆盖索引的关联标量子查询，避免单作品查询或带过滤列表触发四张互动表全表 GROUP BY 扫描。
 export const workSelect = `
     SELECT w.*, v.version_number, v.version_note,
-      COALESCE(f.favorite_count, 0) AS favorite_count,
-      COALESCE(r.rating_average, 0) AS rating_average,
-      COALESCE(r.rating_count, 0) AS rating_count,
-      COALESCE(c.comment_count, 0) AS comment_count,
-      COALESCE(l.launch_count, 0) AS launch_count
+      (SELECT COUNT(*) FROM favorites f WHERE f.work_id = w.id) AS favorite_count,
+      COALESCE((SELECT AVG(r.score) FROM ratings r WHERE r.work_id = w.id), 0) AS rating_average,
+      (SELECT COUNT(*) FROM ratings r WHERE r.work_id = w.id) AS rating_count,
+      (SELECT COUNT(*) FROM comments c WHERE c.work_id = w.id AND c.status = 'visible') AS comment_count,
+      (SELECT COUNT(*) FROM launch_events l WHERE l.work_id = w.id) AS launch_count
     FROM works w
     JOIN work_versions v ON v.id = w.latest_version_id
-    LEFT JOIN (
-      SELECT work_id, COUNT(*) AS favorite_count FROM favorites GROUP BY work_id
-    ) f ON f.work_id = w.id
-    LEFT JOIN (
-      SELECT work_id, AVG(score) AS rating_average, COUNT(*) AS rating_count FROM ratings GROUP BY work_id
-    ) r ON r.work_id = w.id
-    LEFT JOIN (
-      SELECT work_id, COUNT(*) AS comment_count FROM comments WHERE status = 'visible' GROUP BY work_id
-    ) c ON c.work_id = w.id
-    LEFT JOIN (
-      SELECT work_id, COUNT(*) AS launch_count FROM launch_events GROUP BY work_id
-    ) l ON l.work_id = w.id
 `;
 
 export function getWorkRow(workId) {

@@ -263,8 +263,14 @@ publicRouter.get('/', async function (request, response) {
             try {
                 const cover = await ensureCharacterCover(request.user.directories, file);
                 response.setHeader('Content-Type', 'image/webp');
-                // Same URL can refer to a newly edited card or a different logged-in account.
-                response.setHeader('Cache-Control', 'private, no-cache');
+                // Same URL can refer to a newly edited card or a different logged-in account;
+                // versioned URLs (?v=...) can safely live in the private browser cache.
+                response.setHeader(
+                    'Cache-Control',
+                    request.query?.v
+                        ? 'private, max-age=86400, stale-while-revalidate=604800'
+                        : 'private, no-cache',
+                );
                 response.setHeader('Vary', 'Cookie');
                 return response.sendFile(cover);
             } catch (error) {
@@ -279,8 +285,9 @@ publicRouter.get('/', async function (request, response) {
             const folder = getOriginalFolder(request.user.directories, type);
             const pathToOriginalFile = path.resolve(path.join(folder, file));
             if (!fs.existsSync(pathToOriginalFile)) return response.sendStatus(404);
-            // 缩略图内容由源文件派生，可安全缓存一天；Firefox 的特殊处理会在需要时覆盖该头。
-            response.setHeader('Cache-Control', 'public, max-age=86400');
+            // 私人缩略图依赖会话 Cookie 区分用户目录，严禁共享 CDN/代理公共缓存。
+            response.setHeader('Cache-Control', 'private, max-age=86400');
+            response.setHeader('Vary', 'Cookie');
             invalidateFirefoxCache(pathToOriginalFile, request, response);
             return response.sendFile(pathToOriginalFile);
         };
@@ -315,8 +322,9 @@ publicRouter.get('/', async function (request, response) {
         }
 
         if (fs.existsSync(pathToCachedFile)) {
-            // 缩略图内容由源文件派生，可安全缓存一天；Firefox 的特殊处理会在需要时覆盖该头。
-            response.setHeader('Cache-Control', 'public, max-age=86400');
+            // 私人缩略图依赖会话 Cookie 区分用户目录，严禁共享 CDN/代理公共缓存。
+            response.setHeader('Cache-Control', 'private, max-age=86400');
+            response.setHeader('Vary', 'Cookie');
             invalidateFirefoxCache(pathToCachedFile, request, response);
             return response.sendFile(file, { root: thumbnailFolder, dotfiles: 'allow' });
         }

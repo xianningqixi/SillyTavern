@@ -2,8 +2,8 @@ import bodyParser from 'body-parser';
 
 const anonymousJson = bodyParser.json({ limit: '64kb' });
 const anonymousForm = bodyParser.urlencoded({ extended: true, limit: '64kb', parameterLimit: 100 });
-const authenticatedJson = bodyParser.json({ limit: '500mb' });
-const authenticatedForm = bodyParser.urlencoded({ extended: true, limit: '500mb' });
+const authenticatedJson = bodyParser.json({ limit: '32mb' });
+const authenticatedForm = bodyParser.urlencoded({ extended: true, limit: '32mb' });
 
 /**
  * Bound anonymous login/registration payloads while retaining authenticated upload limits.

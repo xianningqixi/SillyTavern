@@ -1042,24 +1042,35 @@ router.post('/recent', async function (request, response) {
         const getCharacterChatFiles = async () => {
             const pngDirents = await fs.promises.readdir(request.user.directories.characters, { withFileTypes: true });
             const pngFiles = pngDirents.filter(e => e.isFile() && path.extname(e.name) === '.png').map(e => e.name);
+            const CONCURRENCY = 16;
 
-            for (const pngFile of pngFiles) {
-                const chatsDirectory = pngFile.replace('.png', '');
-                const pathToChats = path.join(request.user.directories.chats, chatsDirectory);
-                if (!fs.existsSync(pathToChats)) {
-                    continue;
-                }
-                const pathStats = await fs.promises.stat(pathToChats);
-                if (pathStats.isDirectory()) {
-                    const chatFiles = await fs.promises.readdir(pathToChats);
-                    const jsonlFiles = chatFiles.filter(file => path.extname(file) === '.jsonl');
-
-                    for (const file of jsonlFiles) {
-                        const filePath = path.join(pathToChats, file);
-                        const stats = await fs.promises.stat(filePath);
-                        allChatFiles.push({ pngFile, filePath, mtime: stats.mtimeMs });
+            for (let i = 0; i < pngFiles.length; i += CONCURRENCY) {
+                const batch = pngFiles.slice(i, i + CONCURRENCY);
+                await Promise.all(batch.map(async (pngFile) => {
+                    const chatsDirectory = pngFile.replace('.png', '');
+                    const pathToChats = path.join(request.user.directories.chats, chatsDirectory);
+                    let chatDirents;
+                    try {
+                        chatDirents = await fs.promises.readdir(pathToChats, { withFileTypes: true });
+                    } catch {
+                        return;
                     }
-                }
+                    const jsonlFiles = chatDirents
+                        .filter(entry => entry.isFile() && path.extname(entry.name) === '.jsonl')
+                        .map(entry => entry.name);
+                    const fileEntries = await Promise.all(jsonlFiles.map(async (file) => {
+                        try {
+                            const filePath = path.join(pathToChats, file);
+                            const stats = await fs.promises.stat(filePath);
+                            return { pngFile, filePath, mtime: stats.mtimeMs };
+                        } catch {
+                            return null;
+                        }
+                    }));
+                    for (const entry of fileEntries) {
+                        if (entry) allChatFiles.push(entry);
+                    }
+                }));
             }
         };
 

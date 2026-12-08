@@ -11,7 +11,7 @@ import {
     provisionRegistrationAccount,
     rollbackRegistrationAccount,
 } from '../aibar-registration.js';
-import { getPasswordHash, getPasswordSalt, getAllUserHandles } from '../users.js';
+import { getPasswordHash, getPasswordSalt, getAllUserHandles, getUserAvatar } from '../users.js';
 import { getIpAddress, retryAfter } from '../express-common.js';
 import { getConfigValue } from '../util.js';
 
@@ -57,6 +57,32 @@ router.get('/config', (_request, response) => {
     return response.json({ registrationEnabled: getConfigValue('aibar.registrationEnabled', true, 'boolean') });
 });
 
+// 单次往返完成首屏会话引导（CSRF + 注册开关 + 当前已登录用户），消除冷启动 2~4 次串行请求瀑布。
+router.get('/bootstrap', async (request, response) => {
+    try {
+        response.setHeader('Cache-Control', 'no-store');
+        const token = typeof request.generateCsrfToken === 'function'
+            ? request.generateCsrfToken()
+            : (request.session?.csrfToken || 'disabled');
+        const registrationEnabled = getConfigValue('aibar.registrationEnabled', true, 'boolean');
+        const profile = request.user?.profile;
+        const user = profile
+            ? {
+                handle: profile.handle,
+                name: profile.name,
+                avatar: await getUserAvatar(profile.handle),
+                admin: Boolean(profile.admin),
+                password: Boolean(profile.password),
+                created: profile.created,
+            }
+            : null;
+        return response.json({ token, registrationEnabled, user });
+    } catch (error) {
+        console.error('AIBAR bootstrap failed:', error);
+        return response.sendStatus(500);
+    }
+});
+
 router.post('/register', async (request, response) => {
     if (!getConfigValue('aibar.registrationEnabled', true, 'boolean')) {
         return response.status(403).json({ error: '注册已关闭，请使用已有账号登录' });
@@ -76,11 +102,6 @@ router.post('/register', async (request, response) => {
             return response.status(400).json({ error: '请填写有效的账号、昵称和 8 至 128 位密码' });
         }
 
-        const handles = await getAllUserHandles();
-        if (handles.includes(handle)) {
-            return response.status(409).json({ error: '账号已存在' });
-        }
-
         const db = getCommunityDb();
         const invite = inviteCode ? db.prepare(`
                 SELECT * FROM invites
@@ -90,6 +111,11 @@ router.post('/register', async (request, response) => {
             `).get(hashInviteCode(inviteCode), new Date().toISOString()) : null;
         if (inviteCode && !invite) {
             return response.status(403).json({ error: '邀请码无效、已用完或已过期' });
+        }
+
+        const handles = await getAllUserHandles();
+        if (handles.includes(handle)) {
+            return response.status(409).json({ error: '账号已存在' });
         }
 
         const existing = db.prepare(`

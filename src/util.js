@@ -198,6 +198,10 @@ export function formatBytes(numBytes) {
     return bytes.format(numBytes) ?? '';
 }
 
+const MAX_ZIP_ENTRIES = 500;
+const MAX_ZIP_ENTRY_BYTES = 32 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES = 128 * 1024 * 1024;
+
 /**
  * Extracts a file with given extension from an ArrayBuffer containing a ZIP archive.
  * @param {ArrayBufferLike} archiveBuffer Buffer containing a ZIP archive
@@ -213,31 +217,57 @@ export async function extractFileFromZipBuffer(archiveBuffer, fileExtension) {
                     return resolve(null);
                 }
 
+                let settled = false;
+                let entryCount = 0;
+                const finish = (value) => {
+                    if (settled) return;
+                    settled = true;
+                    try {
+                        zipfile.close();
+                    } catch {
+                        // Ignore close errors after finishing extraction.
+                    }
+                    resolve(value);
+                };
+
                 zipfile.readEntry();
 
                 zipfile.on('entry', (entry) => {
+                    if (settled) return;
+                    entryCount += 1;
+                    if (entryCount > MAX_ZIP_ENTRIES) {
+                        console.warn('ZIP archive exceeds maximum entry count');
+                        return finish(null);
+                    }
                     if (entry.fileName.endsWith(fileExtension) && !entry.fileName.startsWith('__MACOSX')) {
+                        if (Number(entry.uncompressedSize) > MAX_ZIP_ENTRY_BYTES) {
+                            console.warn(`ZIP entry ${entry.fileName} exceeds safe size limit`);
+                            return finish(null);
+                        }
                         zipfile.openReadStream(entry, (err, readStream) => {
                             if (err) {
                                 console.warn(`Error opening read stream: ${err.message}`);
                                 return zipfile.readEntry();
-                            } else {
-                                const chunks = [];
-                                readStream.on('data', (chunk) => {
-                                    chunks.push(chunk);
-                                });
-
-                                readStream.on('end', () => {
-                                    const buffer = Buffer.concat(chunks);
-                                    resolve(buffer);
-                                    zipfile.readEntry(); // Continue to the next entry
-                                });
-
-                                readStream.on('error', (err) => {
-                                    console.warn(`Error reading stream: ${err.message}`);
-                                    zipfile.readEntry();
-                                });
                             }
+                            const chunks = [];
+                            let readBytes = 0;
+                            readStream.on('data', (chunk) => {
+                                readBytes += chunk.length;
+                                if (readBytes > MAX_ZIP_ENTRY_BYTES) {
+                                    readStream.destroy(new Error('ZIP entry exceeds maximum unpacked size'));
+                                    return;
+                                }
+                                chunks.push(chunk);
+                            });
+
+                            readStream.on('end', () => {
+                                if (!settled) finish(Buffer.concat(chunks));
+                            });
+
+                            readStream.on('error', (err) => {
+                                console.warn(`Error reading stream: ${err.message}`);
+                                finish(null);
+                            });
                         });
                     } else {
                         zipfile.readEntry();
@@ -246,10 +276,10 @@ export async function extractFileFromZipBuffer(archiveBuffer, fileExtension) {
 
                 zipfile.on('error', (err) => {
                     console.warn('ZIP processing error', err);
-                    resolve(null);
+                    finish(null);
                 });
 
-                zipfile.on('end', () => resolve(null));
+                zipfile.on('end', () => finish(null));
             });
         } catch (error) {
             console.warn('Failed to process ZIP buffer', error);
@@ -321,20 +351,38 @@ export async function extractFilesFromZipBuffer(archiveBuffer, fileNames) {
                 }
 
                 let finished = false;
+                let entryCount = 0;
+                let totalUnpackedBytes = 0;
                 const finalize = () => {
                     if (finished) {
                         return;
                     }
                     finished = true;
+                    try {
+                        zipfile.close();
+                    } catch {
+                        // Ignore close errors after finalizing.
+                    }
                     resolve(results);
                 };
 
                 zipfile.readEntry();
 
                 zipfile.on('entry', (entry) => {
+                    if (finished) return;
+                    entryCount += 1;
+                    if (entryCount > MAX_ZIP_ENTRIES) {
+                        console.warn('ZIP archive exceeds maximum entry count');
+                        return finalize();
+                    }
                     const normalizedEntry = normalizeZipEntryPath(entry.fileName);
                     if (!normalizedEntry || !targets.has(normalizedEntry)) {
                         return zipfile.readEntry();
+                    }
+                    if (Number(entry.uncompressedSize) > MAX_ZIP_ENTRY_BYTES) {
+                        console.warn(`ZIP entry ${normalizedEntry} exceeds safe size limit`);
+                        targets.delete(normalizedEntry);
+                        return targets.size === 0 ? finalize() : zipfile.readEntry();
                     }
 
                     zipfile.openReadStream(entry, (streamErr, readStream) => {
@@ -344,11 +392,21 @@ export async function extractFilesFromZipBuffer(archiveBuffer, fileNames) {
                         }
 
                         const chunks = [];
+                        let entryBytes = 0;
+                        let entryAborted = false;
                         readStream.on('data', (chunk) => {
+                            entryBytes += chunk.length;
+                            totalUnpackedBytes += chunk.length;
+                            if (entryBytes > MAX_ZIP_ENTRY_BYTES || totalUnpackedBytes > MAX_ZIP_TOTAL_BYTES) {
+                                entryAborted = true;
+                                readStream.destroy(new Error('ZIP extraction exceeded safe memory limits'));
+                                return;
+                            }
                             chunks.push(chunk);
                         });
 
                         readStream.on('end', () => {
+                            if (finished || entryAborted) return;
                             results.set(normalizedEntry, Buffer.concat(chunks));
                             targets.delete(normalizedEntry);
 
@@ -361,7 +419,13 @@ export async function extractFilesFromZipBuffer(archiveBuffer, fileNames) {
 
                         readStream.on('error', (streamError) => {
                             console.warn(`Error reading stream: ${streamError.message}`);
-                            zipfile.readEntry();
+                            if (totalUnpackedBytes > MAX_ZIP_TOTAL_BYTES) {
+                                finalize();
+                            } else {
+                                targets.delete(normalizedEntry);
+                                if (targets.size === 0) finalize();
+                                else zipfile.readEntry();
+                            }
                         });
                     });
                 });
@@ -738,18 +802,29 @@ export async function forwardFetchResponse(from, to) {
     }
 
     if (from.body && to.socket) {
-        from.body.pipe(to);
+        const onClose = function () {
+            if (from.body instanceof Readable) from.body.destroy();
+            to.end();
+        };
+        const cleanup = function () {
+            to.off('close', onClose);
+        };
 
-        to.socket.on('close', function () {
-            if (from.body instanceof Readable) from.body.destroy(); // Close the remote stream
+        to.once('close', onClose);
 
-            to.end(); // End the Express response
+        from.body.on('error', function (streamError) {
+            cleanup();
+            console.warn('Upstream streaming response aborted:', streamError?.message || streamError);
+            if (!to.writableEnded) to.end();
         });
 
         from.body.on('end', function () {
+            cleanup();
             console.info('Streaming request finished');
-            to.end();
+            if (!to.writableEnded) to.end();
         });
+
+        from.body.pipe(to);
     } else {
         to.end();
     }

@@ -127,10 +127,11 @@ function modelView(row, { includePrivate = false, includeAdminState = false } = 
 }
 
 export function releaseStaleReservations(db) {
+    const cutoffIso = new Date(Date.now() - (STALE_RESERVATION_MINUTES * 60_000)).toISOString();
     const stale = db.prepare(`
         SELECT * FROM model_usage
-        WHERE status = 'reserved' AND datetime(created_at) < datetime('now', ?)
-    `).all(`-${STALE_RESERVATION_MINUTES} minutes`)
+        WHERE status = 'reserved' AND created_at < ?
+    `).all(cutoffIso)
         .filter(usage => !activeReservationIds.has(usage.id));
     if (!stale.length) return;
 
@@ -268,7 +269,11 @@ function extractContent(payload) {
     if (!payload || typeof payload !== 'object') return '';
     for (const choice of payload.choices || []) {
         add(choice?.message?.content);
+        add(choice?.message?.reasoning_content);
+        add(choice?.message?.reasoning);
         add(choice?.delta?.content);
+        add(choice?.delta?.reasoning_content);
+        add(choice?.delta?.reasoning);
         add(choice?.text);
     }
     if (choiceParts.length) return choiceParts.join('');
@@ -276,10 +281,11 @@ function extractContent(payload) {
     const parts = [];
     const addFallback = (value) => {
         if (typeof value === 'string') parts.push(value);
-        if (Array.isArray(value)) value.forEach(item => addFallback(item?.text ?? item?.content ?? item));
+        if (Array.isArray(value)) value.forEach(item => addFallback(item?.text ?? item?.thinking ?? item?.content ?? item));
     };
     addFallback(payload.content);
     addFallback(payload.delta?.text);
+    addFallback(payload.delta?.thinking);
     addFallback(payload.delta?.content);
     addFallback(payload.response);
     for (const candidate of payload.candidates || []) addFallback(candidate?.content?.parts);
@@ -287,10 +293,18 @@ function extractContent(payload) {
 }
 
 function extractUsage(payload) {
-    const usage = payload?.usage || payload?.usageMetadata;
+    const usage = payload?.usage || payload?.message?.usage || payload?.usageMetadata;
     if (!usage || typeof usage !== 'object') return null;
-    const input = Number(usage.prompt_tokens ?? usage.input_tokens ?? usage.promptTokenCount);
-    const output = Number(usage.completion_tokens ?? usage.output_tokens ?? usage.candidatesTokenCount);
+    const baseInput = Number(usage.prompt_tokens ?? usage.input_tokens ?? usage.promptTokenCount ?? 0);
+    const cacheCreation = Number(usage.cache_creation_input_tokens ?? 0);
+    const cacheRead = Number(usage.cache_read_input_tokens ?? 0);
+    const input = (Number.isFinite(baseInput) ? baseInput : 0)
+        + (Number.isFinite(cacheCreation) && cacheCreation > 0 ? cacheCreation : 0)
+        + (Number.isFinite(cacheRead) && cacheRead > 0 ? cacheRead : 0);
+    const baseOutput = Number(usage.completion_tokens ?? usage.output_tokens ?? usage.candidatesTokenCount ?? 0);
+    const thoughtsOutput = Number(usage.thoughtsTokenCount ?? 0);
+    const output = (Number.isFinite(baseOutput) ? baseOutput : 0)
+        + (Number.isFinite(thoughtsOutput) && thoughtsOutput > 0 ? thoughtsOutput : 0);
     return {
         input: Number.isFinite(input) && input >= 0 ? Math.round(input) : 0,
         output: Number.isFinite(output) && output >= 0 ? Math.round(output) : 0,
@@ -533,7 +547,8 @@ function trustedGenerationBody(body, maxOutputTokens) {
 export function sharedModelGuard(request, response, next) {
     if (request.user?.profile?.admin) return next();
     const normalizedPath = String(request.path || '').toLowerCase().replace(/\/+$/, '') || '/';
-    if (normalizedPath === '/generate' || normalizedPath === '/status') {
+    // 白名单模式：普通用户仅允许调用 /process 进行消息规范化（及无副作用的 /models），其余一律拦截。
+    if (normalizedPath !== '/process' && normalizedPath !== '/models') {
         return response.status(403).json({ error: { message: '请使用管理员提供的共享模型' } });
     }
     return next();
@@ -868,7 +883,14 @@ router.post('/admin/points/codes/create', requireAdminMiddleware, (request, resp
         const amountMicros = pointsToMicros(request.body.amount);
         const count = Math.round(clampNumber(request.body.count, 1, 100, 1));
         const label = String(request.body.label || '').trim().slice(0, 100);
-        const expiresAt = request.body.expiresAt ? new Date(request.body.expiresAt).toISOString() : null;
+        let expiresAt = null;
+        if (request.body.expiresAt) {
+            const parsedTs = Date.parse(String(request.body.expiresAt));
+            if (!Number.isFinite(parsedTs)) {
+                return response.status(400).json({ error: '过期时间格式无效' });
+            }
+            expiresAt = new Date(parsedTs).toISOString();
+        }
         if (amountMicros <= 0) return response.status(400).json({ error: '积分必须大于 0' });
         const db = getCommunityDb();
         const createdAt = nowIso();
@@ -913,8 +935,21 @@ router.post('/admin/points/overview', requireAdminMiddleware, async (_request, r
         const db = getCommunityDb();
         releaseStaleReservations(db);
         const users = await storage.values(item => item.key.startsWith(KEY_PREFIX));
+        const existingRows = new Map(
+            db.prepare('SELECT * FROM point_accounts').all().map(row => [row.user_handle, row]),
+        );
+        const missingHandles = users
+            .map(user => user.handle)
+            .filter(handle => handle && !existingRows.has(handle));
+        if (missingHandles.length) {
+            db.transaction(() => {
+                for (const handle of missingHandles) {
+                    existingRows.set(handle, ensurePointAccount(db, handle));
+                }
+            }).immediate();
+        }
         const accounts = users.map(user => {
-            const account = ensurePointAccount(db, user.handle);
+            const account = existingRows.get(user.handle) || ensurePointAccount(db, user.handle);
             return { handle: user.handle, name: user.name, ...accountView(account) };
         });
         const cards = db.prepare(`

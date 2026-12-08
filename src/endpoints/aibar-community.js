@@ -326,13 +326,14 @@ router.post('/works/list', (request, response) => {
             params.push(request.user.profile.handle);
         }
 
-        const rankingWindows = { daily: '-1 day', weekly: '-7 days', monthly: '-30 days' };
+        const rankingWindowDays = { daily: 1, weekly: 7, monthly: 30 };
         let orderBy = '((launch_count * 3) + (favorite_count * 2) + (rating_average * rating_count)) DESC, w.updated_at DESC';
         if (ranking === 'recent') orderBy = 'w.published_at DESC';
         if (ranking === 'all') orderBy = 'launch_count DESC, favorite_count DESC, rating_average DESC';
-        if (rankingWindows[ranking]) {
-            orderBy = '(SELECT COUNT(*) FROM launch_events rl WHERE rl.work_id = w.id AND datetime(rl.created_at) >= datetime(\'now\', ?)) DESC, launch_count DESC, w.updated_at DESC';
-            params.push(rankingWindows[ranking]);
+        if (rankingWindowDays[ranking]) {
+            const cutoffIso = new Date(Date.now() - (rankingWindowDays[ranking] * 86_400_000)).toISOString();
+            orderBy = '(SELECT COUNT(*) FROM launch_events rl WHERE rl.work_id = w.id AND rl.created_at >= ?) DESC, launch_count DESC, w.updated_at DESC';
+            params.push(cutoffIso);
         }
 
         const rows = db.prepare(`
@@ -449,6 +450,9 @@ router.post('/works/publish', publishRateLimiter, async (request, response) => {
 
 router.get('/works/version/:versionId/:kind', async (request, response) => {
     try {
+        if (request.params.kind !== 'asset' && request.params.kind !== 'cover') {
+            return response.sendStatus(404);
+        }
         const kind = request.params.kind === 'asset' ? 'asset_path' : 'cover_path';
         const version = getCommunityDb().prepare(`
             SELECT v.${kind} AS file_path, v.work_id, w.type, w.status, w.author_handle

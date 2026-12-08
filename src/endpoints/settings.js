@@ -372,8 +372,10 @@ router.post('/restore-snapshot', getFileNameValidationFunction('name'), async (r
         }
 
         const pathToSettings = path.join(request.user.directories.root, SETTINGS_FILE);
-        fs.rmSync(pathToSettings, { force: true });
-        fs.copyFileSync(snapshotPath, pathToSettings);
+        const current = fs.existsSync(pathToSettings) ? readSettingsFile(pathToSettings, { strict: false }) : {};
+        const restored = readSettingsFile(snapshotPath, { strict: true });
+        if (Object.hasOwn(current, 'aibar')) restored.aibar = current.aibar;
+        writeFileAtomicSync(pathToSettings, JSON.stringify(restored, null, 4), 'utf8');
 
         response.sendStatus(204);
     } catch (error) {
