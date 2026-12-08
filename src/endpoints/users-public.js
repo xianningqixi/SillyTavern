@@ -72,6 +72,29 @@ router.post('/login', async (request, response) => {
         const user = await storage.getItem(toKey(request.body.handle));
 
         if (!user) {
+            try {
+                const { getCommunityDb } = await import('../aibar-community-db.js');
+                const normalizedHandle = String(request.body.handle || '').trim().toLowerCase();
+                const pendingReq = getCommunityDb().prepare(`
+                    SELECT id, password_hash, password_salt
+                    FROM registration_requests
+                    WHERE handle = ? AND status = 'pending'
+                    ORDER BY created_at DESC LIMIT 1
+                `).get(normalizedHandle);
+                if (
+                    pendingReq?.password_hash
+                    && pendingReq?.password_salt
+                    && pendingReq.password_hash === getPasswordHash(String(request.body.password || ''), pendingReq.password_salt)
+                ) {
+                    return response.status(403).json({
+                        error: '该账号正在等待管理员审核，通过后即可登录',
+                        code: 'REGISTRATION_PENDING',
+                        requestId: pendingReq.id,
+                    });
+                }
+            } catch {
+                // Fall back to standard credential rejection if community DB is unavailable
+            }
             console.error('Login failed: User', request.body.handle, 'not found');
             return response.status(403).json({ error: 'Incorrect credentials' });
         }

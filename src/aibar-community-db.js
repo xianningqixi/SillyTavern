@@ -480,6 +480,34 @@ export function getCommunityRoot() {
     return root;
 }
 
+function releaseBootOrphanedReservations(db) {
+    const orphaned = db.prepare(`
+        SELECT id, user_handle, reserved_micros
+        FROM model_usage
+        WHERE status = 'reserved'
+    `).all();
+    if (!orphaned.length) return;
+    const completedAt = new Date().toISOString();
+    db.transaction(() => {
+        const release = db.prepare(`
+            UPDATE point_accounts
+            SET held_micros = MAX(0, held_micros - ?), updated_at = ?
+            WHERE user_handle = ?
+        `);
+        const fail = db.prepare(`
+            UPDATE model_usage
+            SET status = 'failed', detail_json = ?, completed_at = ?
+            WHERE id = ? AND status = 'reserved'
+        `);
+        for (const row of orphaned) {
+            const res = fail.run(JSON.stringify({ reason: 'server_restart_recovery' }), completedAt, row.id);
+            if (res.changes) {
+                release.run(row.reserved_micros, completedAt, row.user_handle);
+            }
+        }
+    })();
+}
+
 export function createCommunityDatabase(filePath) {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     const db = new Database(filePath);
@@ -491,6 +519,8 @@ export function createCommunityDatabase(filePath) {
     // 凭据清除是安全兜底而非一次性迁移：即使未来某条审核路径忘记清空
     // 密码哈希，下次启动也会补救，所以每次都跑（小表全扫，代价可忽略）。
     clearReviewedRegistrationCredentials(db);
+    // 单进程 SQLite 架构下，新进程启动时存量 reserved 记录 100% 属于上任已退出进程的遗留冻结，立即释放避免用户重启后撞 402。
+    releaseBootOrphanedReservations(db);
     return db;
 }
 

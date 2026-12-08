@@ -1,12 +1,15 @@
-import fs from 'node:fs';
 import zlib from 'node:zlib';
 import { Buffer } from 'node:buffer';
 
 import encode from './png/encode.js';
 import extract from 'png-chunks-extract';
 import PNGtext from 'png-chunk-text';
-
-const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+import {
+    PNG_SIGNATURE,
+    decodePngTextChunkFast,
+    extractCharacterTextChunksFromBuffer,
+    readAndDecodeCharacterFromPngFile,
+} from './aibar-png-chunks.js';
 
 /**
  * 容错的 PNG chunk 提取：不校验 CRC，忽略 IEND 之后的尾随数据。
@@ -43,8 +46,11 @@ function extractChunksTolerant(image) {
  * @returns {Array<{ name: string, data: Uint8Array }>} chunks
  */
 function extractChunks(image) {
+    const view = Buffer.isBuffer(image)
+        ? new Uint8Array(image.buffer, image.byteOffset, image.byteLength)
+        : new Uint8Array(image);
     try {
-        return extract(new Uint8Array(image));
+        return extract(view);
     } catch (error) {
         console.warn('Strict PNG chunk extraction failed, retrying tolerantly:', error instanceof Error ? error.message : error);
         return extractChunksTolerant(image);
@@ -98,49 +104,76 @@ function decodeItxtChunk(data) {
 }
 
 /**
- * 收集所有文本类 chunk（tEXt/zTXt/iTXt）里的 keyword/text。
- * @param {Array<{ name: string, data: Uint8Array }>} chunks PNG chunks
- * @returns {Array<{ keyword: string, text: string }>}
- */
-function collectTextualChunks(chunks) {
-    const result = [];
-    for (const chunk of chunks) {
-        if (chunk.name === 'tEXt') {
-            try {
-                result.push(PNGtext.decode(chunk.data));
-            } catch {
-                // 忽略坏掉的单个 chunk，继续找其他携带角色数据的 chunk
-            }
-        } else if (chunk.name === 'zTXt') {
-            const decoded = decodeZtxtChunk(chunk.data);
-            if (decoded) result.push(decoded);
-        } else if (chunk.name === 'iTXt') {
-            const decoded = decodeItxtChunk(chunk.data);
-            if (decoded) result.push(decoded);
-        }
-    }
-    return result;
-}
-
-/**
  * @param {{ keyword: string, text: string }} chunk textual chunk
  * @returns {string | null} decoded character JSON, or null when not decodable/parseable
  */
 function decodeCharacterPayload(chunk) {
-    // 规范是 base64(JSON)，但个别工具直接写明文 JSON，两种都试
-    const attempts = [
-        Buffer.from(chunk.text.replace(/\s+/g, ''), 'base64').toString('utf8'),
-        chunk.text,
-    ];
-    for (const candidate of attempts) {
+    // 规范是 base64(JSON)，但个别工具直接写明文 JSON；使用 Node C++ SIMD base64 直解，避免在 20MB 字符串上跑全量正则拷贝
+    const rawText = String(chunk.text || '');
+    const firstNonSpace = rawText.search(/\S/);
+    if (firstNonSpace === -1) return null;
+    if (rawText.charCodeAt(firstNonSpace) === 0x7B /* '{' */) {
         try {
-            JSON.parse(candidate);
-            return candidate;
+            JSON.parse(rawText);
+            return rawText;
         } catch {
-            // 尝试下一个解码方式
+            // 继续尝试 base64 解码
         }
     }
+    try {
+        const decoded = Buffer.from(rawText, 'base64').toString('utf8');
+        JSON.parse(decoded);
+        return decoded;
+    } catch {
+        // 回退尝试去空白 base64 或原始文本
+    }
+    try {
+        const decoded = Buffer.from(rawText.replace(/\s+/g, ''), 'base64').toString('utf8');
+        JSON.parse(decoded);
+        return decoded;
+    } catch {
+        return null;
+    }
+}
+
+function decodeSingleTextChunk(chunk) {
+    if (chunk.name === 'tEXt') {
+        return decodePngTextChunkFast(chunk.data);
+    }
+    if (chunk.name === 'zTXt') {
+        return decodeZtxtChunk(chunk.data);
+    }
+    if (chunk.name === 'iTXt') {
+        return decodeItxtChunk(chunk.data);
+    }
     return null;
+}
+
+function tryDecodeRawCandidate(rawChunk) {
+    const decodedChunk = decodeSingleTextChunk(rawChunk);
+    if (!decodedChunk) return null;
+    return decodeCharacterPayload(decodedChunk);
+}
+
+function resolveCharacterFromScannedChunks({ hasAnyTextChunk, candidates }) {
+    if (!hasAnyTextChunk || candidates.length === 0) {
+        console.error('PNG metadata does not contain any character data.');
+        throw new Error('No PNG metadata.');
+    }
+
+    // ccv3 优先；惰性解码，命中有效 ccv3 时不再重复解码数 MB 的 chara 副本
+    const ordered = [
+        ...candidates.filter((chunk) => chunk.keyword === 'ccv3'),
+        ...candidates.filter((chunk) => chunk.keyword === 'chara'),
+    ];
+
+    for (const rawChunk of ordered) {
+        const payload = tryDecodeRawCandidate(rawChunk);
+        if (payload !== null) return payload;
+    }
+
+    console.error('PNG character metadata is present but could not be decoded as JSON.');
+    throw new Error('Character metadata is corrupted.');
 }
 
 /**
@@ -156,8 +189,8 @@ export const write = (image, data) => {
 
     // Remove existing tEXt chunks
     for (const tEXtChunk of tEXtChunks) {
-        const data = PNGtext.decode(tEXtChunk.data);
-        if (data.keyword.toLowerCase() === 'chara' || data.keyword.toLowerCase() === 'ccv3') {
+        const decoded = decodePngTextChunkFast(tEXtChunk.data);
+        if (decoded && (decoded.keyword.toLowerCase() === 'chara' || decoded.keyword.toLowerCase() === 'ccv3')) {
             chunks.splice(chunks.indexOf(tEXtChunk), 1);
         }
     }
@@ -192,32 +225,8 @@ export const write = (image, data) => {
  * @returns {string} Character data
  */
 export const read = (image) => {
-    const chunks = extractChunks(image);
-    const textChunks = collectTextualChunks(chunks);
-
-    if (textChunks.length === 0) {
-        console.error('PNG metadata does not contain any text chunks.');
-        throw new Error('No PNG metadata.');
-    }
-
-    // ccv3 优先；单个 chunk 损坏时回退到其余可解析的候选，而不是直接判死整张卡
-    const candidates = [
-        ...textChunks.filter((chunk) => chunk.keyword.toLowerCase() === 'ccv3'),
-        ...textChunks.filter((chunk) => chunk.keyword.toLowerCase() === 'chara'),
-    ];
-
-    if (candidates.length === 0) {
-        console.error('PNG metadata does not contain any character data.');
-        throw new Error('No PNG metadata.');
-    }
-
-    for (const candidate of candidates) {
-        const payload = decodeCharacterPayload(candidate);
-        if (payload !== null) return payload;
-    }
-
-    console.error('PNG character metadata is present but could not be decoded as JSON.');
-    throw new Error('Character metadata is corrupted.');
+    const scanned = extractCharacterTextChunksFromBuffer(image);
+    return resolveCharacterFromScannedChunks(scanned);
 };
 
 /**
@@ -231,8 +240,7 @@ export const parse = async (cardUrl, format) => {
 
     switch (fileFormat) {
         case 'png': {
-            const buffer = fs.readFileSync(cardUrl);
-            return read(buffer);
+            return await readAndDecodeCharacterFromPngFile(cardUrl, tryDecodeRawCandidate);
         }
     }
 

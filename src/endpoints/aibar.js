@@ -13,6 +13,7 @@ import { createUserRateLimiter } from '../aibar-rate-limit.js';
 import { SETTINGS_FILE } from '../constants.js';
 import { requireAdminMiddleware } from '../users.js';
 import { triggerAutoSave } from './settings.js';
+import { withUserLock } from '../aibar-user-locks.js';
 
 export const router = express.Router();
 
@@ -416,49 +417,96 @@ router.post('/stories/get', (request, response) => {
     }
 });
 
-router.post('/stories/save', (request, response) => {
+function removeOwnedImageAssetsByIds(request, assetIdsToRemove) {
+    const ids = new Set((assetIdsToRemove || []).filter(Boolean));
+    if (!ids.size) return;
     try {
-        const incoming = request.body.story || {};
-        let existing = {};
-        if (incoming.id) {
-            const { filePath } = getStoryPath(request, incoming.id);
-            if (fs.existsSync(filePath)) {
-                existing = readStoryFile(filePath, incoming.id);
+        const images = readImageIndex(request);
+        const keep = [];
+        let changed = false;
+        for (const asset of images) {
+            if (ids.has(asset.id)) {
+                changed = true;
+                try {
+                    const { filePath } = getImageFilePath(request, asset.fileName);
+                    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+                } catch {
+                    // Best-effort asset file removal
+                }
+            } else {
+                keep.push(asset);
             }
         }
-
-        const story = normalizeStory(incoming, existing);
-        const { filePath } = getStoryPath(request, story.id);
-        // 新建故事时检查每用户上限；更新已有故事始终允许。
-        if (!fs.existsSync(filePath)) {
-            const directory = ensureStoriesDirectory(request);
-            const storyCount = fs.readdirSync(directory).filter(file => file.endsWith('.json')).length;
-            if (storyCount >= USER_STORY_MAX_COUNT) {
-                return response.status(400).send(`故事数量已达到 ${USER_STORY_MAX_COUNT} 个上限，请先删除旧故事`);
-            }
+        if (changed) {
+            writeImageIndex(request, keep);
         }
-        writeFileSyncAtomic(filePath, JSON.stringify(story, null, 4), 'utf8');
-        storySummaryCache.delete(filePath);
-        return response.send(story);
     } catch (error) {
-        console.error(error);
-        return response.status(error instanceof AibarImageError ? error.status : 400).send(publicError(error, '故事保存失败'));
+        console.warn('Failed cleaning orphaned story cover assets:', error);
     }
+}
+
+router.post('/stories/save', async (request, response) => {
+    return withUserLock(request.user?.profile?.handle, () => {
+        try {
+            const incoming = request.body.story || {};
+            let existing = {};
+            if (incoming.id) {
+                const { filePath } = getStoryPath(request, incoming.id);
+                if (fs.existsSync(filePath)) {
+                    existing = readStoryFile(filePath, incoming.id);
+                }
+            }
+
+            const story = normalizeStory(incoming, existing);
+            const { filePath } = getStoryPath(request, story.id);
+            // 新建故事时检查每用户上限；更新已有故事始终允许。
+            if (!fs.existsSync(filePath)) {
+                const directory = ensureStoriesDirectory(request);
+                const storyCount = fs.readdirSync(directory).filter(file => file.endsWith('.json')).length;
+                if (storyCount >= USER_STORY_MAX_COUNT) {
+                    return response.status(400).send(`故事数量已达到 ${USER_STORY_MAX_COUNT} 个上限，请先删除旧故事`);
+                }
+            }
+            writeFileSyncAtomic(filePath, JSON.stringify(story, null, 4), 'utf8');
+            storySummaryCache.delete(filePath);
+            if (existing.coverAssetId && existing.coverAssetId !== story.coverAssetId) {
+                removeOwnedImageAssetsByIds(request, [existing.coverAssetId]);
+            }
+            return response.send(story);
+        } catch (error) {
+            console.error(error);
+            return response.status(error instanceof AibarImageError ? error.status : 400).send(publicError(error, '故事保存失败'));
+        }
+    });
 });
 
-router.post('/stories/delete', (request, response) => {
-    try {
-        const { filePath } = getStoryPath(request, request.body.id);
-        if (!fs.existsSync(filePath)) {
-            return response.status(404).send('Story not found');
+router.post('/stories/delete', async (request, response) => {
+    return withUserLock(request.user?.profile?.handle, () => {
+        try {
+            const { id, filePath } = getStoryPath(request, request.body.id);
+            if (!fs.existsSync(filePath)) {
+                return response.status(404).send('Story not found');
+            }
+            let existing = null;
+            try {
+                existing = readStoryFile(filePath, id);
+            } catch {
+                // Corrupt story JSON can still be deleted cleanly
+            }
+            fs.unlinkSync(filePath);
+            storySummaryCache.delete(filePath);
+            const relatedIds = readImageIndex(request)
+                .filter(img => img.id === existing?.coverAssetId || (img.contextType === 'story' && img.contextId === id))
+                .map(img => img.id);
+            if (relatedIds.length) {
+                removeOwnedImageAssetsByIds(request, relatedIds);
+            }
+            return response.sendStatus(200);
+        } catch (error) {
+            console.error(error);
+            return response.status(publicErrorStatus(error)).send(publicError(error, '请求处理失败'));
         }
-        fs.unlinkSync(filePath);
-        storySummaryCache.delete(filePath);
-        return response.sendStatus(200);
-    } catch (error) {
-        console.error(error);
-        return response.status(publicErrorStatus(error)).send(publicError(error, '请求处理失败'));
-    }
+    });
 });
 
 router.post('/images/list', (request, response) => {
@@ -480,74 +528,78 @@ router.post('/images/list', (request, response) => {
     }
 });
 
-router.post('/images/save', imageSaveLimiter, (request, response) => {
-    try {
-        const { buffer, format } = parseImageData(request.body.image);
-        const id = normalizeImageId(request.body.id);
-        // 新图片受每用户数量上限约束；覆盖已有编号的图片始终允许。
-        const existingImages = readImageIndex(request);
-        if (existingImages.length >= USER_IMAGE_MAX_COUNT && !existingImages.some(image => image.id === id)) {
-            return response.status(400).send(`图片数量已达到 ${USER_IMAGE_MAX_COUNT} 张上限，请先删除旧图片`);
-        }
-        const previousImage = existingImages.find(image => image.id === id);
-        const fileName = `${id}.${format}`;
-        const { filePath } = getImageFilePath(request, fileName);
-        writeFileSyncAtomic(filePath, buffer);
-        if (previousImage?.fileName && previousImage.fileName !== fileName) {
-            try {
-                const { filePath: oldPath } = getImageFilePath(request, previousImage.fileName);
-                if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
-            } catch {
-                // Ignore cleanup failure for stale format files.
+router.post('/images/save', imageSaveLimiter, async (request, response) => {
+    return withUserLock(request.user?.profile?.handle, () => {
+        try {
+            const { buffer, format } = parseImageData(request.body.image);
+            const id = normalizeImageId(request.body.id);
+            // 新图片受每用户数量上限约束；覆盖已有编号的图片始终允许。
+            const existingImages = readImageIndex(request);
+            if (existingImages.length >= USER_IMAGE_MAX_COUNT && !existingImages.some(image => image.id === id)) {
+                return response.status(400).send(`图片数量已达到 ${USER_IMAGE_MAX_COUNT} 张上限，请先删除旧图片`);
             }
+            const previousImage = existingImages.find(image => image.id === id);
+            const fileName = `${id}.${format}`;
+            const { filePath } = getImageFilePath(request, fileName);
+            writeFileSyncAtomic(filePath, buffer);
+            if (previousImage?.fileName && previousImage.fileName !== fileName) {
+                try {
+                    const { filePath: oldPath } = getImageFilePath(request, previousImage.fileName);
+                    if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+                } catch {
+                    // Ignore cleanup failure for stale format files.
+                }
+            }
+
+            const now = new Date().toISOString();
+            const asset = {
+                id,
+                fileName,
+                url: `/api/aibar/images/file/${encodeURIComponent(fileName)}`,
+                format,
+                contextType: String(request.body.contextType || '').trim(),
+                contextId: String(request.body.contextId || '').trim().slice(0, 240),
+                prompt: String(request.body.prompt || '').trim().slice(0, 20_000),
+                negativePrompt: String(request.body.negativePrompt || '').trim().slice(0, 20_000),
+                provider: String(request.body.provider || '').trim().slice(0, 120),
+                model: String(request.body.model || '').trim().slice(0, 240),
+                width: Number(request.body.width) || undefined,
+                height: Number(request.body.height) || undefined,
+                seed: request.body.seed === undefined ? undefined : String(request.body.seed),
+                createdAt: now,
+            };
+
+            const images = existingImages.filter(image => image.id !== id);
+            images.push(asset);
+            writeImageIndex(request, images);
+            return response.send(asset);
+        } catch (error) {
+            console.error(error);
+            return response.status(error instanceof AibarImageError ? error.status : 400).send(publicError(error, '图片保存失败'));
         }
-
-        const now = new Date().toISOString();
-        const asset = {
-            id,
-            fileName,
-            url: `/api/aibar/images/file/${encodeURIComponent(fileName)}`,
-            format,
-            contextType: String(request.body.contextType || '').trim(),
-            contextId: String(request.body.contextId || '').trim().slice(0, 240),
-            prompt: String(request.body.prompt || '').trim().slice(0, 20_000),
-            negativePrompt: String(request.body.negativePrompt || '').trim().slice(0, 20_000),
-            provider: String(request.body.provider || '').trim().slice(0, 120),
-            model: String(request.body.model || '').trim().slice(0, 240),
-            width: Number(request.body.width) || undefined,
-            height: Number(request.body.height) || undefined,
-            seed: request.body.seed === undefined ? undefined : String(request.body.seed),
-            createdAt: now,
-        };
-
-        const images = existingImages.filter(image => image.id !== id);
-        images.push(asset);
-        writeImageIndex(request, images);
-        return response.send(asset);
-    } catch (error) {
-        console.error(error);
-        return response.status(error instanceof AibarImageError ? error.status : 400).send(publicError(error, '图片保存失败'));
-    }
+    });
 });
 
-router.post('/images/delete', (request, response) => {
-    try {
-        const id = String(request.body.id || '').trim();
-        const images = readImageIndex(request);
-        const asset = images.find(image => image.id === id);
-        if (!asset) {
-            return response.status(404).send('Image not found');
+router.post('/images/delete', async (request, response) => {
+    return withUserLock(request.user?.profile?.handle, () => {
+        try {
+            const id = String(request.body.id || '').trim();
+            const images = readImageIndex(request);
+            const asset = images.find(image => image.id === id);
+            if (!asset) {
+                return response.status(404).send('Image not found');
+            }
+            const { filePath } = getImageFilePath(request, asset.fileName);
+            if (fs.existsSync(filePath)) {
+                fs.unlinkSync(filePath);
+            }
+            writeImageIndex(request, images.filter(image => image.id !== id));
+            return response.sendStatus(200);
+        } catch (error) {
+            console.error(error);
+            return response.status(publicErrorStatus(error)).send(publicError(error, '请求处理失败'));
         }
-        const { filePath } = getImageFilePath(request, asset.fileName);
-        if (fs.existsSync(filePath)) {
-            fs.unlinkSync(filePath);
-        }
-        writeImageIndex(request, images.filter(image => image.id !== id));
-        return response.sendStatus(200);
-    } catch (error) {
-        console.error(error);
-        return response.status(publicErrorStatus(error)).send(publicError(error, '请求处理失败'));
-    }
+    });
 });
 
 router.get('/images/file/:fileName', (request, response) => {
@@ -591,23 +643,25 @@ router.post('/settings/get', (request, response) => {
 
 // 服务端在 aibar 键下做浅合并，前端只提交增量。这样 AIBAR 与 /st-compat 原生
 // 界面并发写设置时不会再发生整个 settings.json 的 last-writer-wins 互相覆盖。
-router.post('/settings/save', (request, response) => {
-    try {
-        const updates = request.body;
-        if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
-            return response.status(400).json({ error: '设置更新必须是对象' });
+router.post('/settings/save', async (request, response) => {
+    return withUserLock(request.user?.profile?.handle, () => {
+        try {
+            const updates = request.body;
+            if (!updates || typeof updates !== 'object' || Array.isArray(updates)) {
+                return response.status(400).json({ error: '设置更新必须是对象' });
+            }
+            const { filePath, settings } = readUserSettings(request, { strict: true });
+            const merged = { ...settings, aibar: { ...getAibarSection(settings), ...updates } };
+            const serialized = JSON.stringify(merged, null, 4);
+            if (Buffer.byteLength(serialized, 'utf8') > AIBAR_SETTINGS_MAX_BYTES) {
+                return response.status(413).json({ error: '设置内容过大，无法保存' });
+            }
+            writeFileSyncAtomic(filePath, serialized, 'utf8');
+            triggerAutoSave(request.user.profile.handle);
+            return response.json({ settings: merged.aibar });
+        } catch (error) {
+            console.error('AIBAR settings save failed:', error);
+            return response.status(publicErrorStatus(error, 500)).json({ error: publicError(error, '设置保存失败') });
         }
-        const { filePath, settings } = readUserSettings(request, { strict: true });
-        const merged = { ...settings, aibar: { ...getAibarSection(settings), ...updates } };
-        const serialized = JSON.stringify(merged, null, 4);
-        if (Buffer.byteLength(serialized, 'utf8') > AIBAR_SETTINGS_MAX_BYTES) {
-            return response.status(413).json({ error: '设置内容过大，无法保存' });
-        }
-        writeFileSyncAtomic(filePath, serialized, 'utf8');
-        triggerAutoSave(request.user.profile.handle);
-        return response.json({ settings: merged.aibar });
-    } catch (error) {
-        console.error('AIBAR settings save failed:', error);
-        return response.status(publicErrorStatus(error, 500)).json({ error: publicError(error, '设置保存失败') });
-    }
+    });
 });

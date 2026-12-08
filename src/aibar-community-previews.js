@@ -7,6 +7,7 @@ import { sync as writeFileSyncAtomic } from 'write-file-atomic';
 
 import { getCommunityDb, getCommunityRoot } from './aibar-community-db.js';
 import { Jimp } from './jimp.js';
+import { readPixelOnlyPngFromFile } from './aibar-png-chunks.js';
 
 const MAX_PREVIEW_DIMENSION = 8192;
 const MAX_PREVIEW_PIXELS = 25_000_000;
@@ -15,9 +16,12 @@ const PREVIEW_WIDTH = 384;
 const PREVIEW_HEIGHT = 512;
 const PREVIEW_QUALITY = 80;
 const PREVIEW_MIME = 'image/webp';
-const MAX_CONCURRENT_GENERATIONS = 2;
+const MAX_CONCURRENT_GENERATIONS = 4;
+const NEGATIVE_PREVIEW_TTL_MS = 5 * 60 * 1000;
+const NEGATIVE_PREVIEW_MAX = 1024;
 
 const generationJobs = new Map();
+const failedPreviews = new Map();
 const generationQueue = [];
 let activeGenerations = 0;
 
@@ -83,7 +87,7 @@ function scheduleGeneration(task) {
 }
 
 async function generatePreview(sourcePath, previewPath) {
-    const raw = await fs.promises.readFile(sourcePath);
+    const raw = await readPixelOnlyPngFromFile(sourcePath);
     const dims = imageSize(raw);
     if (!dims?.width || !dims?.height || dims.width > MAX_PREVIEW_DIMENSION || dims.height > MAX_PREVIEW_DIMENSION || (dims.width * dims.height) > MAX_PREVIEW_PIXELS) {
         throw new Error('Community cover dimensions exceed safe decoding limits');
@@ -99,14 +103,35 @@ export async function ensureCommunityCoverPreview({ workId, versionId, coverPath
     const destination = communityCoverPreviewPath(workId, versionId);
     if (hasUsablePreview(destination)) return { path: destination, created: false };
 
+    const neg = failedPreviews.get(destination);
+    if (neg) {
+        if (Date.now() < neg.expiresAt) {
+            throw Object.assign(new Error(neg.message || 'Community cover decode failed (cached)'), { status: 422 });
+        }
+        failedPreviews.delete(destination);
+    }
+
     const existingJob = generationJobs.get(destination);
     if (existingJob) return existingJob;
 
     const job = scheduleGeneration(async () => {
         if (hasUsablePreview(destination)) return { path: destination, created: false };
-        const source = resolveCoverSource(coverPath);
-        await generatePreview(source, destination);
-        return { path: destination, created: true };
+        try {
+            const source = resolveCoverSource(coverPath);
+            await generatePreview(source, destination);
+            failedPreviews.delete(destination);
+            return { path: destination, created: true };
+        } catch (error) {
+            if (failedPreviews.size >= NEGATIVE_PREVIEW_MAX) {
+                const oldest = failedPreviews.keys().next().value;
+                if (oldest) failedPreviews.delete(oldest);
+            }
+            failedPreviews.set(destination, {
+                expiresAt: Date.now() + NEGATIVE_PREVIEW_TTL_MS,
+                message: error instanceof Error ? error.message : 'Community cover decode failed',
+            });
+            throw error;
+        }
     }).finally(() => generationJobs.delete(destination));
     generationJobs.set(destination, job);
     return job;

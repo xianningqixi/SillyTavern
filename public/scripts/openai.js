@@ -1636,8 +1636,18 @@ export function tryParseStreamingError(response, decoded, { quiet = false } = {}
         // these do not throw correctly (equiv to Error("[object Object]"))
         // if trying to fix "[object Object]" displayed to users, start here
 
+        if (data.code === 'INSUFFICIENT_POINTS' || response.status === 402) {
+            const msg = (typeof data.error === 'string' ? data.error : data.error?.message) || '积分不足，请返回 AIBAR 兑换额度卡';
+            const detail = (typeof data.available === 'number' && typeof data.required === 'number')
+                ? `${msg}（当前可用 ${data.available}，预估需要 ${data.required}）`
+                : msg;
+            !quiet && toastr.warning(detail, 'AIBAR 积分不足');
+            throw new Error(detail);
+        }
+
         if (data.error) {
-            !quiet && toastr.error(data.error.message || response.statusText, 'Chat Completion API');
+            const errMsg = typeof data.error === 'string' ? data.error : (data.error.message || data.message || response.statusText || `请求失败 (${response.status})`);
+            !quiet && toastr.error(errMsg, 'Chat Completion API');
             throw new Error(data);
         }
 

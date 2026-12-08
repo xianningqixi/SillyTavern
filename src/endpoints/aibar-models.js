@@ -16,7 +16,9 @@ export const router = express.Router();
 
 const POINT_SCALE = 1_000_000;
 const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
-const STALE_RESERVATION_MINUTES = 30;
+const STALE_RESERVATION_MINUTES = 5;
+const STREAM_IDLE_TIMEOUT_MS = 120_000;
+const ALLOWED_PURPOSES = new Set(['chat', 'regenerate', 'memory', 'draft', 'reply_draft', 'test']);
 const GENERATE_MAX_MESSAGES = 400;
 const GENERATE_MAX_MESSAGES_LENGTH = 400_000;
 const GENERATE_MAX_CONCURRENCY = 3;
@@ -214,7 +216,12 @@ export function determineReservationMicros(upperBoundMicros, realisticMicros, av
     return null;
 }
 
-function reserveGeneration(userHandle, model, inputTokens, maxOutputTokens, realisticInputTokens) {
+function normalizePurpose(raw) {
+    const value = String(raw || '').trim().toLowerCase();
+    return ALLOWED_PURPOSES.has(value) ? value : 'chat';
+}
+
+function reserveGeneration(userHandle, model, inputTokens, maxOutputTokens, realisticInputTokens, meta = {}) {
     const db = getCommunityDb();
     releaseStaleReservations(db);
     const reservedMicros = calculateCostMicros(
@@ -231,6 +238,8 @@ function reserveGeneration(userHandle, model, inputTokens, maxOutputTokens, real
     );
     const usageId = crypto.randomUUID();
     const createdAt = nowIso();
+    const purpose = normalizePurpose(meta.purpose);
+    const characterName = String(meta.characterName || '').trim().slice(0, 100);
 
     let holdMicros = 0;
     const account = db.transaction(() => {
@@ -257,7 +266,7 @@ function reserveGeneration(userHandle, model, inputTokens, maxOutputTokens, real
     })();
 
     trackActiveReservation(usageId);
-    return { usageId, reservedMicros: holdMicros, maxOutputTokens, account };
+    return { usageId, reservedMicros: holdMicros, maxOutputTokens, account, purpose, characterName };
 }
 
 function extractContent(payload) {
@@ -429,7 +438,14 @@ export function settleGeneration(reservation, model, capture, estimatedInputToke
                     -chargedMicros,
                     balanceAfter,
                     usage.id,
-                    JSON.stringify({ modelId: model.id, inputTokens: summary.inputTokens, outputTokens: outputTokensForBilling }),
+                    JSON.stringify({
+                        modelId: model.id,
+                        modelName: model.name,
+                        purpose: reservation.purpose || 'chat',
+                        ...(reservation.characterName ? { characterName: reservation.characterName } : {}),
+                        inputTokens: summary.inputTokens,
+                        outputTokens: outputTokensForBilling,
+                    }),
                     completedAt,
                 );
             }
@@ -439,12 +455,40 @@ export function settleGeneration(reservation, model, capture, estimatedInputToke
     }
 }
 
-export function instrumentResponse(response, onComplete) {
+export function instrumentResponse(response, onComplete, options = {}) {
     const capture = { body: null, chunks: [], capturedBytes: 0, statusCode: 200 };
     const decoder = new StringDecoder('utf8');
     const originalWrite = response.write.bind(response);
     const originalEnd = response.end.bind(response);
+    const idleTimeoutMs = Number(options.idleTimeoutMs) > 0 ? Number(options.idleTimeoutMs) : 0;
+    let idleTimer = null;
+    const clearIdleWatchdog = () => {
+        if (idleTimer) {
+            clearTimeout(idleTimer);
+            idleTimer = null;
+        }
+    };
+    const armIdleWatchdog = () => {
+        if (!idleTimeoutMs) return;
+        clearIdleWatchdog();
+        idleTimer = setTimeout(() => {
+            idleTimer = null;
+            capture.timedOut = true;
+            try {
+                if (typeof response.destroy === 'function') {
+                    response.destroy(new Error('Upstream generation stream idle timeout'));
+                } else {
+                    originalEnd();
+                }
+            } catch {
+                // Best-effort abort to release held balance and concurrency slot
+            }
+        }, idleTimeoutMs);
+        idleTimer.unref?.();
+    };
+    armIdleWatchdog();
     const captureChunk = (chunk, encoding) => {
+        armIdleWatchdog();
         if (capture.capturedBytes >= MAX_CAPTURE_BYTES || chunk == null || typeof chunk === 'function') return;
         const buffer = typeof chunk === 'string'
             ? Buffer.from(chunk, typeof encoding === 'string' ? encoding : 'utf8')
@@ -461,6 +505,7 @@ export function instrumentResponse(response, onComplete) {
     };
     response.end = function (chunk, ...args) {
         captureChunk(chunk, args[0]);
+        clearIdleWatchdog();
         return originalEnd(chunk, ...args);
     };
 
@@ -468,6 +513,7 @@ export function instrumentResponse(response, onComplete) {
     const complete = () => {
         if (completed) return;
         completed = true;
+        clearIdleWatchdog();
         if (capture.capturedBytes < MAX_CAPTURE_BYTES) {
             const tail = decoder.end();
             if (tail) capture.chunks.push(tail);
@@ -492,11 +538,19 @@ function applySharedModel(body, model, directories) {
     body.chat_completion_source = model.source;
     body.model = model.model;
     body.secret_id = model.secret_id || undefined;
-    body.temperature = Number(model.temperature);
+    body.temperature = Number.isFinite(body.temperature)
+        ? clampNumber(body.temperature, 0, 2, Number(model.temperature))
+        : Number(model.temperature);
     body.max_tokens = Math.round(clampNumber(body.max_tokens, 1, model.max_tokens, model.max_tokens));
-    body.top_p = Number(model.top_p);
-    body.presence_penalty = Number(model.presence_penalty);
-    body.frequency_penalty = Number(model.frequency_penalty);
+    body.top_p = Number.isFinite(body.top_p)
+        ? clampNumber(body.top_p, 0.05, 1, Number(model.top_p))
+        : Number(model.top_p);
+    body.presence_penalty = Number.isFinite(body.presence_penalty)
+        ? clampNumber(body.presence_penalty, -2, 2, Number(model.presence_penalty))
+        : Number(model.presence_penalty);
+    body.frequency_penalty = Number.isFinite(body.frequency_penalty)
+        ? clampNumber(body.frequency_penalty, -2, 2, Number(model.frequency_penalty))
+        : Number(model.frequency_penalty);
     if (model.source === CHAT_COMPLETION_SOURCES.CUSTOM) {
         body.custom_url = model.endpoint;
     } else if (model.endpoint) {
@@ -534,7 +588,7 @@ export function validateGenerationMessages(messages) {
 }
 
 function trustedGenerationBody(body, maxOutputTokens) {
-    return {
+    const trusted = {
         type: 'normal',
         messages: body.messages,
         stream: Boolean(body.stream),
@@ -542,6 +596,19 @@ function trustedGenerationBody(body, maxOutputTokens) {
         user_name: String(body.user_name || '').slice(0, 100),
         char_name: String(body.char_name || '').slice(0, 100),
     };
+    if (typeof body.temperature === 'number' && Number.isFinite(body.temperature)) {
+        trusted.temperature = clampNumber(body.temperature, 0, 2, 0.7);
+    }
+    if (typeof body.top_p === 'number' && Number.isFinite(body.top_p)) {
+        trusted.top_p = clampNumber(body.top_p, 0.05, 1, 1);
+    }
+    if (typeof body.presence_penalty === 'number' && Number.isFinite(body.presence_penalty)) {
+        trusted.presence_penalty = clampNumber(body.presence_penalty, -2, 2, 0);
+    }
+    if (typeof body.frequency_penalty === 'number' && Number.isFinite(body.frequency_penalty)) {
+        trusted.frequency_penalty = clampNumber(body.frequency_penalty, -2, 2, 0);
+    }
+    return trusted;
 }
 
 export function sharedModelGuard(request, response, next) {
@@ -766,6 +833,10 @@ router.post('/models/generate', generateRateLimiter, async (request, response) =
             reservationInputTokens,
             maxOutputTokens,
             settlementInputTokens,
+            {
+                purpose: request.body?.aibar_purpose,
+                characterName: request.body?.char_name,
+            },
         );
         instrumentResponse(response, capture => {
             try {
@@ -774,7 +845,7 @@ router.post('/models/generate', generateRateLimiter, async (request, response) =
                 // 结算失败也必须归还并发槽位，避免用户永久卡在 429。
                 releaseConcurrencySlot();
             }
-        });
+        }, { idleTimeoutMs: STREAM_IDLE_TIMEOUT_MS });
         responseInstrumented = true;
         request.body = trustedGenerationBody(request.body, maxOutputTokens);
         const directories = getUserDirectories(owner.handle);

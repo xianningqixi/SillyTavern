@@ -97,15 +97,29 @@ export class CharacterIntroCache {
         this.concurrency = concurrency;
         this.maxPending = maxPending;
         this.tasks = new Map();
+        this.memory = new Map();
         this.queue = [];
         this.active = 0;
     }
 
     read(hash) {
         if (!/^[a-f0-9]{64}$/.test(hash || '')) return null;
+        const dir = this.directory();
+        const memKey = `${dir}\0${hash}`;
+        if (this.memory.has(memKey)) {
+            return this.memory.get(memKey);
+        }
         try {
-            const record = JSON.parse(fs.readFileSync(path.join(this.directory(), `${hash}.json`), 'utf8'));
-            return record.hash === hash && typeof record.summary === 'string' ? record : null;
+            const record = JSON.parse(fs.readFileSync(path.join(dir, `${hash}.json`), 'utf8'));
+            const valid = record.hash === hash && typeof record.summary === 'string' ? record : null;
+            if (valid) {
+                if (this.memory.size >= 4096) {
+                    const oldest = this.memory.keys().next().value;
+                    if (oldest) this.memory.delete(oldest);
+                }
+                this.memory.set(memKey, valid);
+            }
+            return valid;
         } catch {
             return null;
         }
@@ -152,6 +166,7 @@ export class CharacterIntroCache {
             const directory = this.directory();
             fs.mkdirSync(directory, { recursive: true });
             writeFileAtomicSync.sync(path.join(directory, `${hash}.json`), JSON.stringify(record), { mode: 0o600 });
+            this.memory.set(`${directory}\0${hash}`, record);
         } catch {
             console.warn('AIBAR character introduction cache could not be saved.');
         }

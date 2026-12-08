@@ -3452,3 +3452,193 @@ test('aibar character summary list persists tiny summaries into SQLite and coale
     assert.equal(persisted.shallow, true);
     assert.match(persisted.content_hash, /^[a-f0-9]{64}$/);
 });
+
+test('aibar PNG chunk stripper and cover generator handle >1.5 MiB ComfyUI tEXt chunks without WASM panic', async () => {
+    const zlib = await import('node:zlib');
+    const { readPixelOnlyPngFromFile } = await import('../src/aibar-png-chunks.js');
+    const { parse: parseCharacterCard } = await import('../src/character-card-parser.js');
+    const { ensureCharacterCover } = await import('../src/aibar-character-covers.js');
+
+    function makePngTextChunk(keyword, text) {
+        const typeBuf = Buffer.from('tEXt', 'ascii');
+        const dataBuf = Buffer.concat([
+            Buffer.from(keyword, 'latin1'),
+            Buffer.from([0]),
+            Buffer.from(text, 'latin1'),
+        ]);
+        const lenBuf = Buffer.allocUnsafe(4);
+        lenBuf.writeUInt32BE(dataBuf.length, 0);
+        const crcBuf = Buffer.allocUnsafe(4);
+        crcBuf.writeUInt32BE(zlib.crc32(Buffer.concat([typeBuf, dataBuf])) >>> 0, 0);
+        return Buffer.concat([lenBuf, typeBuf, dataBuf, crcBuf]);
+    }
+
+    // Strip any existing tEXt chunks from default_Seraphina.png and splice a 1.6 MB ComfyUI workflow + chara chunk before IDAT.
+    const baseBuffer = fs.readFileSync(path.resolve('default/content/default_Seraphina.png'));
+    const keptParts = [baseBuffer.subarray(0, 8)];
+    let inserted = false;
+    let offset = 8;
+    while (offset + 8 <= baseBuffer.length) {
+        const len = baseBuffer.readUInt32BE(offset);
+        const type = baseBuffer.toString('ascii', offset + 4, offset + 8);
+        const end = offset + 12 + len;
+        if (type === 'IDAT' && !inserted) {
+            inserted = true;
+            keptParts.push(makePngTextChunk('workflow', JSON.stringify({ nodes: 'x'.repeat(1_600_000) })));
+            const charaPayload = Buffer.from(JSON.stringify({
+                spec: 'chara_card_v2',
+                spec_version: '2.0',
+                data: {
+                    name: 'ComfyUI Heavy Card',
+                    description: 'Survived giant tEXt metadata',
+                    first_mes: '欢迎来到仙途。',
+                },
+            }), 'utf8').toString('base64');
+            keptParts.push(makePngTextChunk('chara', charaPayload));
+        }
+        if (type !== 'tEXt') {
+            keptParts.push(baseBuffer.subarray(offset, end));
+        }
+        offset = end;
+    }
+
+    const poisonedPath = path.join(testRoot, 'comfy-heavy-card.png');
+    fs.writeFileSync(poisonedPath, Buffer.concat(keptParts));
+
+    const pixelOnly = await readPixelOnlyPngFromFile(poisonedPath);
+    assert.ok(pixelOnly);
+    assert.ok(pixelOnly.length < fs.statSync(poisonedPath).size - 1_500_000);
+
+    const parsedJson = await parseCharacterCard(poisonedPath, 'png');
+    assert.ok(parsedJson);
+    assert.equal(JSON.parse(parsedJson).data.name, 'ComfyUI Heavy Card');
+
+    const coverResult = await ensureCharacterCover(
+        { root: testRoot, characters: testRoot, thumbnailsAvatar: path.join(testRoot, 'comfy-thumbs') },
+        'comfy-heavy-card.png',
+        'cover',
+    );
+    const coverPath = coverResult?.path || coverResult;
+    assert.ok(coverPath && fs.existsSync(coverPath));
+    assert.equal(sizeOf(fs.readFileSync(coverPath)).type, 'webp');
+});
+
+test('recent chats endpoint does not hang on trailing blank lines and caches summaries by stat', async () => {
+    const { router: chatsRouter } = await import('../src/endpoints/chats.js');
+    const recentHandler = getRouteHandler(chatsRouter, '/recent');
+    const chatTestRoot = path.join(testRoot, 'recent-chats-trailing-newline');
+    const chatDirs = {
+        root: chatTestRoot,
+        characters: path.join(chatTestRoot, 'characters'),
+        chats: path.join(chatTestRoot, 'chats'),
+    };
+    fs.mkdirSync(chatDirs.characters, { recursive: true });
+    fs.mkdirSync(path.join(chatDirs.chats, 'Seraphina'), { recursive: true });
+    fs.copyFileSync(
+        path.resolve('default/content/default_Seraphina.png'),
+        path.join(chatDirs.characters, 'Seraphina.png'),
+    );
+
+    const chatFile = path.join(chatDirs.chats, 'Seraphina', '2026-12-08@10h00m00s.jsonl');
+    const longReply = '星辰大海'.repeat(200);
+    fs.writeFileSync(chatFile, [
+        JSON.stringify({ user_name: '旅人', character_name: 'Seraphina', chat_metadata: { aibar: { storyId: 's1' }, giant_unused: 'z'.repeat(5000) } }),
+        JSON.stringify({ name: 'Seraphina', is_user: false, mes: '你好，旅人。', send_date: '2026-12-08T10:00:00Z' }),
+        JSON.stringify({ name: '旅人', is_user: true, mes: '今晚风很大。', send_date: '2026-12-08T10:01:00Z' }),
+        JSON.stringify({ name: 'Seraphina', is_user: false, mes: longReply, send_date: '2026-12-08T10:02:00Z' }),
+        '',
+        '',
+    ].join('\n'), 'utf8');
+
+    const res = await invokeRoute(recentHandler, { max: 5, metadata: true }, undefined, { userDirectories: chatDirs });
+    assert.equal(res.status, 200);
+    assert.equal(Array.isArray(res.body), true);
+    assert.equal(res.body.length, 1);
+    assert.equal(res.body[0].chat_items, 3);
+    assert.equal(res.body[0].chat_metadata.aibar.storyId, 's1');
+    assert.equal(res.body[0].chat_metadata.giant_unused, undefined);
+    assert.ok(res.body[0].mes.length <= 401);
+});
+
+test('createCommunityDatabase recovers orphaned reserved holds on boot', () => {
+    const bootDbPath = path.join(testRoot, 'boot-recovery.sqlite');
+    const firstBoot = createCommunityDatabase(bootDbPath);
+    const now = new Date().toISOString();
+    firstBoot.prepare(`
+        INSERT INTO point_accounts (user_handle, balance_micros, held_micros, updated_at)
+        VALUES ('crash-user', 1000000, 400000, ?)
+    `).run(now);
+    firstBoot.prepare(`
+        INSERT INTO model_usage (id, user_handle, model_id, reserved_micros, charged_micros, status, detail_json, created_at)
+        VALUES ('orphan-res-1', 'crash-user', 'm1', 400000, 0, 'reserved', '{}', ?)
+    `).run(now);
+    firstBoot.close();
+
+    const restartedDb = createCommunityDatabase(bootDbPath);
+    const account = restartedDb.prepare('SELECT balance_micros, held_micros FROM point_accounts WHERE user_handle = ?').get('crash-user');
+    const usage = restartedDb.prepare('SELECT status, detail_json FROM model_usage WHERE id = ?').get('orphan-res-1');
+    restartedDb.close();
+
+    assert.equal(account.balance_micros, 1000000);
+    assert.equal(account.held_micros, 0);
+    assert.equal(usage.status, 'failed');
+    assert.equal(JSON.parse(usage.detail_json).reason, 'server_restart_recovery');
+});
+
+test('community works/get includes character preview fields and myLaunchedCopy tracking, and withUserLock serializes per user', async () => {
+    const { withUserLock } = await import('../src/aibar-user-locks.js');
+    const order = [];
+    await Promise.all([
+        withUserLock('alice', async () => {
+            order.push('alice-1-start');
+            await new Promise(resolve => setTimeout(resolve, 20));
+            order.push('alice-1-end');
+        }),
+        withUserLock('alice', async () => {
+            order.push('alice-2-start');
+            order.push('alice-2-end');
+        }),
+    ]);
+    assert.deepEqual(order, ['alice-1-start', 'alice-1-end', 'alice-2-start', 'alice-2-end']);
+
+    const publishWork = getRouteHandler(communityRouter, '/works/publish');
+    const getWork = getRouteHandler(communityRouter, '/works/get');
+    const launchWork = getRouteHandler(communityRouter, '/works/launch');
+
+    fs.copyFileSync(
+        path.resolve('default/content/default_Seraphina.png'),
+        path.join(directories.characters, 'preview-check-card.png'),
+    );
+    const published = await invokeRoute(publishWork, {
+        sourceType: 'character',
+        sourceId: 'preview-check-card.png',
+        title: 'Preview Check Character',
+    });
+    assert.equal(published.status, 201);
+
+    const playerRoot = path.join(testRoot, 'preview-player');
+    const playerDirs = {
+        root: playerRoot,
+        characters: path.join(playerRoot, 'characters'),
+        chats: path.join(playerRoot, 'chats'),
+        thumbnailsAvatar: path.join(playerRoot, 'thumbnails', 'avatar'),
+        worlds: path.join(playerRoot, 'worlds'),
+    };
+    for (const dir of Object.values(playerDirs)) fs.mkdirSync(dir, { recursive: true });
+    const playerProfile = { handle: 'preview-player', name: 'Preview Player', admin: false };
+
+    const beforeLaunch = await invokeRoute(getWork, { id: published.body.id }, playerProfile, { userDirectories: playerDirs });
+    assert.equal(beforeLaunch.status, 200);
+    assert.ok(beforeLaunch.body.preview);
+    assert.equal(typeof beforeLaunch.body.preview.openingGreeting, 'string');
+    assert.ok(beforeLaunch.body.preview.openingGreeting.length > 0);
+    assert.equal(beforeLaunch.body.myLaunchedCopy, undefined);
+
+    const launched = await invokeRoute(launchWork, { id: published.body.id }, playerProfile, { userDirectories: playerDirs });
+    assert.equal(launched.status, 201);
+
+    const afterLaunch = await invokeRoute(getWork, { id: published.body.id }, playerProfile, { userDirectories: playerDirs });
+    assert.equal(afterLaunch.status, 200);
+    assert.ok(afterLaunch.body.myLaunchedCopy);
+    assert.equal(afterLaunch.body.myLaunchedCopy.avatar, launched.body.avatar);
+});

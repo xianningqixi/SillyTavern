@@ -19,7 +19,7 @@ export function createUserRateLimiter({ points, duration, message = '操作过�
             return next();
         } catch (error) {
             if (error instanceof RateLimiterRes) {
-                return retryAfter(response, error).status(429).json({ error: message });
+                return retryAfter(response, error).status(429).json({ error: message, message });
             }
             return next(error);
         }

@@ -722,7 +722,14 @@ function renderAibarCompatibilityBanner({ returnTo = '/aibar/', blocked = false,
     back.type = 'button';
     back.className = 'aibar-compat-back';
     back.textContent = '返回 AIBAR';
-    back.addEventListener('click', () => window.location.assign(isSafeAibarReturnPath(returnTo) ? returnTo : '/aibar/'));
+    back.addEventListener('click', () => {
+        try {
+            sessionStorage.removeItem('aibar.st-compat.active-session');
+        } catch {
+            // Ignore sessionStorage restrictions
+        }
+        window.location.assign(isSafeAibarReturnPath(returnTo) ? returnTo : '/aibar/');
+    });
 
     banner.append(copy, back);
     (document.getElementById('sheld') || document.body).prepend(banner);
@@ -734,16 +741,11 @@ function renderAibarCompatibilityBanner({ returnTo = '/aibar/', blocked = false,
     }
 }
 
-function getAibarCompatibilityApproval({ consume = false } = {}) {
-    if (!window.location.pathname.startsWith('/st-compat')) return null;
-    const nonce = new URLSearchParams(window.location.search).get('aibar_approval');
-    if (!nonce || !/^[a-z0-9-]{8,128}$/i.test(nonce)) return null;
+const AIBAR_ST_COMPAT_ACTIVE_SESSION_KEY = 'aibar.st-compat.active-session';
+const AIBAR_ST_COMPAT_ACTIVE_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 
-    const key = `${AIBAR_ST_COMPAT_APPROVAL_PREFIX}${nonce}`;
-    const raw = sessionStorage.getItem(key);
-    if (consume) sessionStorage.removeItem(key);
+function parseValidAibarApprovalPayload(raw) {
     if (!raw) return null;
-
     try {
         const approval = JSON.parse(raw);
         if (
@@ -764,6 +766,35 @@ function getAibarCompatibilityApproval({ consume = false } = {}) {
     } catch {
         return null;
     }
+}
+
+function getAibarCompatibilityApproval({ consume = false } = {}) {
+    if (!window.location.pathname.startsWith('/st-compat')) return null;
+    const nonce = new URLSearchParams(window.location.search).get('aibar_approval');
+    if (nonce && /^[a-z0-9-]{8,128}$/i.test(nonce)) {
+        const key = `${AIBAR_ST_COMPAT_APPROVAL_PREFIX}${nonce}`;
+        const raw = sessionStorage.getItem(key);
+        if (consume) sessionStorage.removeItem(key);
+        const approval = parseValidAibarApprovalPayload(raw);
+        if (approval) {
+            if (consume) {
+                try {
+                    sessionStorage.setItem(AIBAR_ST_COMPAT_ACTIVE_SESSION_KEY, JSON.stringify({
+                        ...approval,
+                        expiresAt: Date.now() + AIBAR_ST_COMPAT_ACTIVE_SESSION_TTL_MS,
+                    }));
+                } catch {
+                    // Ignore sessionStorage write failures
+                }
+            }
+            return approval;
+        }
+    }
+
+    // 同一标签页按 F5 或移动端内存回收刷新时，复用当前 Tab 已授权的活跃兼容会话，避免刷新即红框自锁
+    const persisted = parseValidAibarApprovalPayload(sessionStorage.getItem(AIBAR_ST_COMPAT_ACTIVE_SESSION_KEY));
+    if (persisted) return persisted;
+    return null;
 }
 
 function hasValidAibarCompatibilityApproval() {

@@ -29,6 +29,9 @@ export function characterContentHash(character) {
  */
 export function toAibarCharacterSummary(character) {
     const description = character.description || character.data?.description || '';
+    const creatorNotes = character.data?.creator_notes || character.creatorcomment || '';
+    const scenario = character.scenario || character.data?.scenario || '';
+    const firstMes = character.first_mes || character.data?.first_mes || '';
     return {
         shallow: true,
         content_hash: characterContentHash(character),
@@ -36,6 +39,9 @@ export function toAibarCharacterSummary(character) {
         avatar: character.avatar,
         fav: character.fav,
         description: String(description).slice(0, 600),
+        creator_notes: String(creatorNotes).slice(0, 400),
+        scenario: String(scenario).slice(0, 400),
+        first_mes_preview: String(firstMes).slice(0, 300),
         tags: character.tags || character.data?.tags || [],
         date_added: character.date_added,
         create_date: character.create_date,

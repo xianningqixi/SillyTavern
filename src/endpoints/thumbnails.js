@@ -10,7 +10,8 @@ import { imageSize as sizeOf } from 'image-size';
 import { getConfigValue, invalidateFirefoxCache } from '../util.js';
 import { getThumbnailResolution, isAnimatedWebP, isAnimatedApng, thumbnailDimensions as dimensions } from './image-metadata.js';
 import { ResizeStrategy } from '@jimp/plugin-resize';
-import { ensureCharacterCover } from '../aibar-character-covers.js';
+import { ensureCharacterCover, invalidateCharacterCovers } from '../aibar-character-covers.js';
+import { readPixelOnlyPngFromFile } from '../aibar-png-chunks.js';
 
 export const publicRouter = express.Router();
 export const apiRouter = express.Router();
@@ -85,10 +86,14 @@ export function invalidateThumbnail(directories, type, file) {
     const folder = getThumbnailFolder(directories, type);
     if (folder === undefined) throw new Error('Invalid thumbnail type');
 
-    const pathToThumbnail = path.join(folder, sanitize(file));
+    const safeFile = sanitize(file);
+    const pathToThumbnail = path.join(folder, safeFile);
 
     if (fs.existsSync(pathToThumbnail)) {
         fs.unlinkSync(pathToThumbnail);
+    }
+    if (type === 'avatar') {
+        invalidateCharacterCovers(directories, safeFile);
     }
 }
 
@@ -148,34 +153,31 @@ export async function generateThumbnail(directories, type, file, forceGenerate =
         }
 
         const fileExtension = path.extname(file).toLowerCase();
-
-        // For WebP files, we must check if they are animated, as Jimp cannot process them.
-        // If isKnownAnimated is false, we assume the caller knows it is static and skip this check.
-        if (fileExtension === '.webp' && isKnownAnimated !== false) {
-            const buffer = fs.readFileSync(pathToOriginalFile);
-            const isAnimated = isAnimatedWebP(buffer);
-            if (isAnimated) {
-                // The client is expected to handle it.
-                return { path: null, aspectRatio: null, resolution: null };
-            }
-        }
-
-        // For PNG files, check if they are actually APNGs.
-        if (fileExtension === '.png' && isKnownAnimated !== false) {
-            const buffer = fs.readFileSync(pathToOriginalFile);
-            const isAnimated = isAnimatedApng(buffer);
-            if (isAnimated) {
-                // The client is expected to handle it.
-                return { path: null, aspectRatio: null, resolution: null };
-            }
-        }
-
         if (SKIPPED_EXTENSIONS.has(fileExtension)) {
             return { path: null, aspectRatio: null, resolution: null };
         }
 
+        let preloadedBuffer = null;
+
+        // For WebP files, we must check if they are animated, as Jimp cannot process them.
+        // If isKnownAnimated is false, we assume the caller knows it is static and skip this check.
+        if (fileExtension === '.webp') {
+            preloadedBuffer = await fs.promises.readFile(pathToOriginalFile);
+            if (isKnownAnimated !== false && isAnimatedWebP(preloadedBuffer)) {
+                return { path: null, aspectRatio: null, resolution: null };
+            }
+        }
+
+        // For PNG files, strip large metadata chunks once (avoiding double readFileSync and >1MiB tEXt WASM crashes) and check APNG.
+        if (fileExtension === '.png') {
+            preloadedBuffer = await readPixelOnlyPngFromFile(pathToOriginalFile);
+            if (isKnownAnimated !== false && isAnimatedApng(preloadedBuffer)) {
+                return { path: null, aspectRatio: null, resolution: null };
+            }
+        }
+
         // Process the image to generate thumbnail
-        const result = await processSingleImage(file, originalFolder, thumbnailFolder, type);
+        const result = await processSingleImage(file, originalFolder, thumbnailFolder, type, preloadedBuffer);
         if (result.success) {
             return { path: pathToCachedFile, aspectRatio: result.aspectRatio ?? null, resolution: result.resolution ?? null };
         } else {
@@ -196,12 +198,12 @@ export async function generateThumbnail(directories, type, file, forceGenerate =
  * @param {ThumbnailType} type - The type of thumbnail to generate.
  * @returns {Promise<{success: boolean, filename?: string, error?: string, aspectRatio?: number, resolution?: number}>} Result of the processing.
  */
-async function processSingleImage(file, originalFolder, thumbnailFolder, type) {
+async function processSingleImage(file, originalFolder, thumbnailFolder, type, preloadedBuffer = null) {
     const pathToOriginalFile = path.join(originalFolder, file);
     const pathToCachedFile = path.join(thumbnailFolder, file);
 
     try {
-        const fileBuffer = fs.readFileSync(pathToOriginalFile);
+        const fileBuffer = preloadedBuffer || await readPixelOnlyPngFromFile(pathToOriginalFile);
         const image = await Jimp.read(fileBuffer);
 
         // Calculate aspect ratio from original image dimensions
@@ -276,7 +278,8 @@ publicRouter.get('/', async function (request, response) {
             } catch (error) {
                 if (error.code === 'ENOENT') return response.sendStatus(404);
                 if (error.status === 503) return response.sendStatus(503);
-                // Never fall back to the multi-megabyte PNG containing the full card payload.
+                // Never fall back to the multi-megabyte PNG containing the full card payload; cache 500 briefly + server negative-cache to prevent retry storms.
+                response.setHeader('Cache-Control', 'private, max-age=60');
                 return response.sendStatus(500);
             }
         }
@@ -315,8 +318,26 @@ publicRouter.get('/', async function (request, response) {
         // Try to generate thumbnail if it doesn't exist
         if (!fs.existsSync(pathToCachedFile)) {
             const thumbResult = await generateThumbnail(request.user.directories, type, file, false);
-            // If generation failed (path is null), serve the original file
+            // If generation failed (path is null), only serve original if it is an animated image or small asset (never multi-MB character PNGs!)
             if (!thumbResult.path) {
+                const origFolder = getOriginalFolder(request.user.directories, type);
+                const origPath = path.resolve(path.join(origFolder, file));
+                if (!fs.existsSync(origPath)) return response.sendStatus(404);
+                try {
+                    const origBuf = fileExtension === '.png' || fileExtension === '.webp'
+                        ? await readPixelOnlyPngFromFile(origPath)
+                        : null;
+                    const animatedFallback = (fileExtension === '.png' && origBuf && isAnimatedApng(origBuf))
+                        || (fileExtension === '.webp' && origBuf && isAnimatedWebP(origBuf));
+                    const stat = fs.statSync(origPath);
+                    if (!animatedFallback && type === 'avatar' && stat.size > 512 * 1024) {
+                        response.setHeader('Cache-Control', 'private, max-age=60');
+                        return response.sendStatus(422);
+                    }
+                } catch {
+                    response.setHeader('Cache-Control', 'private, max-age=60');
+                    return response.sendStatus(422);
+                }
                 return serveOriginal();
             }
         }

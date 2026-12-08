@@ -20,6 +20,8 @@ import { TavernCardValidator } from '../validator/TavernCardValidator.js';
 import { parse, read, write } from '../character-card-parser.js';
 import { readWorldInfoFile } from './worldinfo.js';
 import { generateThumbnail, invalidateThumbnail } from './thumbnails.js';
+import { isAnimatedApng } from './image-metadata.js';
+import { readPixelOnlyPngFromFile } from '../aibar-png-chunks.js';
 import { importRisuSprites } from './sprites.js';
 import { getUserDirectories } from '../users.js';
 import { getChatInfo } from './chats.js';
@@ -40,9 +42,20 @@ const useShallowCharacters = !!getConfigValue('performance.lazyLoadCharacters', 
 const useDiskCache = !!getConfigValue('performance.useDiskCache', true, 'boolean');
 // Separate small summaries from the much larger PNG/JSON cache. File stats invalidate edits.
 const aibarSummaryCache = new MemoryLimitedMap('16mb');
-const AIBAR_SUMMARY_CACHE_VERSION = 2;
+const AIBAR_SUMMARY_CACHE_VERSION = 3;
 const CHARACTER_LIST_CONCURRENCY = 4;
 const inFlightCharacterLists = new Map();
+
+function deletePersistentSummariesForFile(imgFile) {
+    try {
+        const prefix = JSON.stringify([imgFile]).slice(0, -1) + ',%';
+        getCommunityDb()
+            .prepare('DELETE FROM character_summary_cache WHERE cache_key LIKE ?')
+            .run(prefix);
+    } catch {
+        // Best-effort cache cleanup
+    }
+}
 
 function readPersistentSummary(cacheKey) {
     try {
@@ -367,7 +380,11 @@ async function parseImageBuffer(buffer, crop) {
  */
 async function tryReadImage(imgPath, crop) {
     try {
-        const rawImg = await Jimp.read(imgPath);
+        const stripped = await readPixelOnlyPngFromFile(imgPath);
+        if (isAnimatedApng(stripped)) {
+            return fs.readFileSync(imgPath);
+        }
+        const rawImg = await Jimp.read(stripped);
         return await applyAvatarCropResize(rawImg, crop);
     } catch (error) {
         // If it's an unsupported type of image (APNG) - just read the file as buffer
@@ -1191,8 +1208,11 @@ router.post('/rename', validateAvatarUrlMiddleware, async function (request, res
             fs.rmSync(oldChatsPath, { recursive: true, force: true });
         }
 
-        // Remove the old character file
+        // Remove the old character file and clean caches/thumbnails
         fs.unlinkSync(oldAvatarPath);
+        invalidateThumbnail(request.user.directories, 'avatar', request.body.avatar_url);
+        memoryCache.delete(oldAvatarPath);
+        deletePersistentSummariesForFile(oldAvatarPath);
 
         // Return new avatar name to ST
         return response.send({ avatar: newAvatarName });
@@ -1513,7 +1533,8 @@ router.post('/merge-attributes', getFileNameValidationFunction('avatar'), async 
             response.status(400).send({ message: `Validation failed for ${update.avatar}`, error: result.error });
         }
     } catch (exception) {
-        response.status(500).send({ message: 'Unexpected error while saving character.', error: exception.toString() });
+        console.error('Unexpected error while saving character:', exception);
+        response.status(500).send({ message: 'Unexpected error while saving character.' });
     }
 });
 
@@ -1534,6 +1555,8 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
 
     fs.unlinkSync(avatarPath);
     invalidateThumbnail(request.user.directories, 'avatar', request.body.avatar_url);
+    memoryCache.delete(avatarPath);
+    deletePersistentSummariesForFile(avatarPath);
     let dir_name = (request.body.avatar_url.replace('.png', ''));
 
     if (!dir_name.length) {

@@ -27,6 +27,8 @@ import {
 } from '../aibar-community-shared.js';
 import { requireAdminMiddleware } from '../users.js';
 import { generateThumbnail } from './thumbnails.js';
+import { triggerAutoSave } from './settings.js';
+import { withUserLock } from '../aibar-user-locks.js';
 import {
     ensureCommunityCoverPreview,
     removeCommunityCoverPreviews,
@@ -158,6 +160,9 @@ function installMods(request, sourceMods, { skipInvalid = false, reuseAnyState =
         settings.aibar.simple_ui_mods = existing;
         journal?.captureFile(settingsPath);
         writeFileSyncAtomic(settingsPath, JSON.stringify(settings, null, 4), 'utf8');
+        if (request.user?.profile?.handle && request.user?.directories?.backups && fs.existsSync(request.user.directories.backups)) {
+            triggerAutoSave(request.user.profile.handle);
+        }
     }
     return { importedIds, installedMods };
 }
@@ -414,9 +419,10 @@ router.post('/works/get', (request, response) => {
             mine: comment.user_handle === request.user.profile.handle,
         }));
         let mod;
+        let preview;
+        const latest = db.prepare('SELECT id, payload_json FROM work_versions WHERE id = ?').get(row.latest_version_id);
+        const snapshot = safeJson(latest?.payload_json, null);
         if (row.type === 'mod') {
-            const latest = db.prepare('SELECT payload_json FROM work_versions WHERE id = ?').get(row.latest_version_id);
-            const snapshot = safeJson(latest?.payload_json, null);
             const normalized = normalizeModSnapshot(snapshot?.mod);
             mod = {
                 name: normalized.name,
@@ -424,12 +430,38 @@ router.post('/works/get', (request, response) => {
                 content: normalized.content,
                 position: normalized.position,
             };
+        } else if (snapshot) {
+            const charData = snapshot.character?.data || snapshot.character || {};
+            const storyData = snapshot.story || {};
+            const opening = String(storyData.openingAssistantMessage || charData.first_mes || '').trim().slice(0, 800);
+            const scenario = String(storyData.scenario || charData.scenario || '').trim().slice(0, 600);
+            const description = String(charData.creator_notes || charData.description || '').trim().slice(0, 600);
+            const altList = Array.isArray(charData.alternate_greetings) ? charData.alternate_greetings.filter(Boolean) : [];
+            preview = {
+                characterName: String(charData.name || '').trim().slice(0, 120),
+                openingGreeting: opening,
+                scenario,
+                description,
+                alternateGreetingCount: altList.length,
+            };
+        }
+        let myLaunchedCopy = null;
+        if (row.type !== 'mod' && request.user?.directories && latest?.id) {
+            const existingCopy = findReusableLaunchCopy(db, request, row, { id: latest.id });
+            if (existingCopy) {
+                myLaunchedCopy = {
+                    avatar: existingCopy.avatar,
+                    ...(existingCopy.story?.id ? { storyId: existingCopy.story.id } : {}),
+                };
+            }
         }
         return response.json({
             ...workStats(row, request.user.profile.handle, request.user.profile.admin),
             versions,
             comments,
             ...(mod ? { mod } : {}),
+            ...(preview ? { preview } : {}),
+            ...(myLaunchedCopy ? { myLaunchedCopy } : {}),
         });
     } catch (error) {
         console.error('AIBAR work detail failed:', error);
@@ -477,8 +509,23 @@ router.get('/works/version/:versionId/:kind', async (request, response) => {
                 response.setHeader('Cache-Control', IMMUTABLE_COVER_CACHE_CONTROL);
                 return response.sendFile(preview.path);
             } catch (error) {
-                console.warn(`AIBAR cover preview fallback for version ${request.params.versionId}:`, error);
-                response.setHeader('Cache-Control', IMMUTABLE_COVER_CACHE_CONTROL);
+                console.warn(`AIBAR cover preview failed for version ${request.params.versionId}:`, error instanceof Error ? error.message : error);
+                // Never leak or stream a multi-megabyte raw character card PNG as a cover image fallback.
+                const rawPath = resolveCommunityAsset(version.file_path);
+                let allowSmallImageFallback = version.type !== 'character';
+                if (allowSmallImageFallback) {
+                    try {
+                        allowSmallImageFallback = fs.statSync(rawPath).size <= 512 * 1024;
+                    } catch {
+                        allowSmallImageFallback = false;
+                    }
+                }
+                if (!allowSmallImageFallback) {
+                    response.setHeader('Cache-Control', 'private, max-age=60');
+                    return response.sendStatus(422);
+                }
+                response.setHeader('Cache-Control', 'private, max-age=300');
+                return response.sendFile(rawPath);
             }
         }
         return response.sendFile(resolveCommunityAsset(version.file_path));
@@ -709,7 +756,10 @@ router.post('/works/launch', launchRateLimiter, async (request, response) => {
 
         if (work.type === 'mod') {
             const sourceMod = normalizeModSnapshot(snapshot.mod);
-            const { installedMods } = installMods(request, [sourceMod], { journal });
+            const { installedMods } = await withUserLock(
+                request.user?.profile?.handle,
+                () => installMods(request, [sourceMod], { journal }),
+            );
             const mod = installedMods[0];
             if (!mod) throw new Error('提示词 MOD 导入失败');
 
@@ -785,9 +835,15 @@ router.post('/works/launch', launchRateLimiter, async (request, response) => {
             fs.mkdirSync(storiesDirectory, { recursive: true });
             const storyId = crypto.randomUUID();
             const copiedAt = nowIso();
-            const installed = installStoryDependencies(request, snapshot.dependencies, snapshot.story, journal);
+            const installed = await withUserLock(
+                request.user?.profile?.handle,
+                () => installStoryDependencies(request, snapshot.dependencies, snapshot.story, journal),
+            );
             installedMods = installed.installedMods;
-            const cover = copyStoryCover(request, version, storyId, journal);
+            const cover = await withUserLock(
+                request.user?.profile?.handle,
+                () => copyStoryCover(request, version, storyId, journal),
+            );
             const sharedModelId = String(snapshot.story?.modelProfileId || '');
             const sharedModel = sharedModelId
                 ? db.prepare('SELECT id FROM shared_models WHERE id = ? AND enabled = 1').get(sharedModelId)

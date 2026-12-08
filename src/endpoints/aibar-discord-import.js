@@ -25,6 +25,7 @@ import {
 } from '../aibar-community-shared.js';
 import { requireAdminMiddleware } from '../users.js';
 import { importCharacterBuffer } from './characters.js';
+import { invalidateThumbnail } from './thumbnails.js';
 import {
     DiscordImportFetchError,
     fetchDiscordAttachment,
@@ -697,8 +698,20 @@ router.post('/works/publish-discord-batch', requireAdminMiddleware, discordBatch
             fetchItem: item => fetchDiscordAttachment(item.url),
             publishItem: async (item, fetched) => {
                 const fileName = await importCharacterBuffer(fetched.buffer, item.format, request);
-                const published = await publishDiscordCharacter(request, `${fileName}.png`, item.source);
-                return { status: published.status, versionId: published.versionId, workId: published.work.id };
+                const stagedAvatar = `${fileName}.png`;
+                try {
+                    const published = await publishDiscordCharacter(request, stagedAvatar, item.source);
+                    return { status: published.status, versionId: published.versionId, workId: published.work.id };
+                } finally {
+                    // 批量同步面向公共社区目录，发布或去重完成后立即回收管理员私人目录的临时中转卡，防止堆积数 GB 副本。
+                    try {
+                        const stagedPath = path.join(request.user.directories.characters, stagedAvatar);
+                        if (fs.existsSync(stagedPath)) fs.unlinkSync(stagedPath);
+                        invalidateThumbnail(request.user.directories, 'avatar', stagedAvatar);
+                    } catch {
+                        // Best-effort staging cleanup
+                    }
+                }
             },
         });
         return response.json({
