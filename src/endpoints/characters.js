@@ -28,6 +28,7 @@ import { CharXParser, persistCharXAssets } from '../charx.js';
 import cacheBuster from '../middleware/cacheBuster.js';
 import { characterContentHash, toAibarCharacterSummary } from '../aibar-character-summary.js';
 import { characterIntros } from '../aibar-character-intros.js';
+import { getCommunityDb } from '../aibar-community-db.js';
 
 // With 100 MB limit it would take roughly 3000 characters to reach this limit
 const memoryCacheCapacity = getConfigValue('performance.memoryCacheCapacity', '100mb');
@@ -39,6 +40,43 @@ const useShallowCharacters = !!getConfigValue('performance.lazyLoadCharacters', 
 const useDiskCache = !!getConfigValue('performance.useDiskCache', true, 'boolean');
 // Separate small summaries from the much larger PNG/JSON cache. File stats invalidate edits.
 const aibarSummaryCache = new MemoryLimitedMap('16mb');
+const AIBAR_SUMMARY_CACHE_VERSION = 2;
+const CHARACTER_LIST_CONCURRENCY = 4;
+const inFlightCharacterLists = new Map();
+
+function readPersistentSummary(cacheKey) {
+    try {
+        const row = getCommunityDb()
+            .prepare('SELECT summary_json FROM character_summary_cache WHERE cache_key = ?')
+            .get(cacheKey);
+        return typeof row?.summary_json === 'string' ? row.summary_json : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+function writePersistentSummary(cacheKey, serialized) {
+    try {
+        getCommunityDb()
+            .prepare('INSERT OR REPLACE INTO character_summary_cache (cache_key, summary_json, updated_at) VALUES (?, ?, ?)')
+            .run(cacheKey, serialized, Date.now());
+    } catch {
+        // Persistence is best-effort; memory cache still serves the warm path.
+    }
+}
+
+async function mapWithConcurrency(items, concurrency, worker) {
+    const results = new Array(items.length);
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+        while (cursor < items.length) {
+            const index = cursor++;
+            results[index] = await worker(items[index], index);
+        }
+    });
+    await Promise.all(workers);
+    return results;
+}
 
 class DiskCache {
     /**
@@ -439,7 +477,7 @@ const processCharacter = async (item, directories, { shallow, summary = false, f
     try {
         const imgFile = path.join(directories.characters, item);
         const charStat = fs.statSync(imgFile);
-        const cacheKey = JSON.stringify([imgFile, charStat.size, charStat.mtimeMs, charStat.ctimeMs]);
+        const cacheKey = JSON.stringify([imgFile, charStat.size, charStat.mtimeMs, charStat.ctimeMs, AIBAR_SUMMARY_CACHE_VERSION]);
         const chatsDirectory = path.join(directories.chats, item.replace('.png', ''));
         const { chatSize, dateLastChat } = calculateChatSize(chatsDirectory);
         const withIntro = character => ({
@@ -449,10 +487,18 @@ const processCharacter = async (item, directories, { shallow, summary = false, f
                 return getCharaCardV2(JSON.parse(data), directories, false);
             }),
         });
-        const cached = summary && aibarSummaryCache.get(cacheKey);
-        if (cached) {
-            return withIntro({ ...JSON.parse(cached), chat_size: chatSize, date_last_chat: dateLastChat });
+        if (summary) {
+            let cached = aibarSummaryCache.get(cacheKey);
+            if (!cached) {
+                cached = readPersistentSummary(cacheKey);
+                if (cached) aibarSummaryCache.set(cacheKey, cached);
+            }
+            if (cached) {
+                return withIntro({ ...JSON.parse(cached), chat_size: chatSize, date_last_chat: dateLastChat });
+            }
         }
+        // Yield before cold PNG/JSON parsing so large batch refreshes never starve the event loop.
+        await new Promise(resolve => setImmediate(resolve));
         const imgData = await readCharacterData(imgFile);
         if (imgData === undefined) throw new Error('Failed to read character file');
 
@@ -467,7 +513,9 @@ const processCharacter = async (item, directories, { shallow, summary = false, f
         character.data_size = calculateDataSize(jsonObject?.data);
         if (summary) {
             const result = toAibarCharacterSummary(character);
-            aibarSummaryCache.set(cacheKey, JSON.stringify(result));
+            const serialized = JSON.stringify(result);
+            aibarSummaryCache.set(cacheKey, serialized);
+            writePersistentSummary(cacheKey, serialized);
             return withIntro(result);
         }
         if (fingerprint) {
@@ -1521,13 +1569,31 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
  */
 router.post('/all', async function (request, response) {
     try {
-        const files = fs.readdirSync(request.user.directories.characters);
-        const pngFiles = files.filter(file => file.endsWith('.png'));
-        const processingPromises = pngFiles.map(file => processCharacter(file, request.user.directories, {
-            shallow: useShallowCharacters,
-            summary: request.body?.format === 'aibar-summary',
-        }));
-        const data = (await Promise.all(processingPromises)).filter(c => c.name);
+        const format = request.body?.format === 'aibar-summary' ? 'aibar-summary' : 'full';
+        const flightKey = `${request.user.directories.characters}:${format}`;
+        let pending = inFlightCharacterLists.get(flightKey);
+        if (!pending) {
+            const directories = request.user.directories;
+            pending = (async () => {
+                const files = fs.readdirSync(directories.characters);
+                const pngFiles = files.filter(file => file.endsWith('.png'));
+                const processed = await mapWithConcurrency(
+                    pngFiles,
+                    CHARACTER_LIST_CONCURRENCY,
+                    file => processCharacter(file, directories, {
+                        shallow: useShallowCharacters,
+                        summary: format === 'aibar-summary',
+                    }),
+                );
+                return processed.filter(c => c.name);
+            })().finally(() => {
+                if (inFlightCharacterLists.get(flightKey) === pending) {
+                    inFlightCharacterLists.delete(flightKey);
+                }
+            });
+            inFlightCharacterLists.set(flightKey, pending);
+        }
+        const data = await pending;
         return response.send(data);
     } catch (err) {
         console.error(err);

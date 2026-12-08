@@ -3417,3 +3417,38 @@ test('community launches reuse an existing private copy for the same work versio
     assert.deepEqual(fs.readdirSync(storiesDir).sort(), storyFilesAfterFirst);
     assert.deepEqual(fs.readdirSync(testerDirs.characters).sort(), charFilesAfterFirst);
 });
+
+test('aibar character summary list persists tiny summaries into SQLite and coalesces concurrent scans', async () => {
+    const allCharacters = getRouteHandler(charactersRouter, '/all');
+    const summaryRoot = path.join(testRoot, 'summary-persist');
+    const summaryDirs = {
+        root: summaryRoot,
+        characters: path.join(summaryRoot, 'characters'),
+        chats: path.join(summaryRoot, 'chats'),
+    };
+    fs.mkdirSync(summaryDirs.characters, { recursive: true });
+    fs.mkdirSync(summaryDirs.chats, { recursive: true });
+    fs.copyFileSync(
+        path.resolve('default/content/default_Seraphina.png'),
+        path.join(summaryDirs.characters, 'persist-test.png'),
+    );
+
+    const [first, second] = await Promise.all([
+        invokeRoute(allCharacters, { format: 'aibar-summary' }, undefined, { userDirectories: summaryDirs }),
+        invokeRoute(allCharacters, { format: 'aibar-summary' }, undefined, { userDirectories: summaryDirs }),
+    ]);
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    assert.equal(first.body.length, 1);
+    assert.equal(second.body.length, 1);
+    assert.equal(first.body[0].avatar, 'persist-test.png');
+
+    const cachedRows = getCommunityDb()
+        .prepare('SELECT cache_key, summary_json FROM character_summary_cache WHERE cache_key LIKE ?')
+        .all(`%${path.join(summaryDirs.characters, 'persist-test.png')}%`);
+    assert.equal(cachedRows.length, 1);
+    const persisted = JSON.parse(cachedRows[0].summary_json);
+    assert.equal(persisted.avatar, 'persist-test.png');
+    assert.equal(persisted.shallow, true);
+    assert.match(persisted.content_hash, /^[a-f0-9]{64}$/);
+});

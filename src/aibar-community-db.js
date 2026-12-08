@@ -222,6 +222,12 @@ CREATE TABLE IF NOT EXISTS user_budgets (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS character_summary_cache (
+    cache_key TEXT PRIMARY KEY,
+    summary_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_works_latest ON works(status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_works_published ON works(status, published_at DESC);
 CREATE INDEX IF NOT EXISTS idx_works_author ON works(author_handle, updated_at DESC);
