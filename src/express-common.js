@@ -36,6 +36,10 @@ export function getIpFromRequest(req) {
  * @returns {string|undefined} The client IP address
  */
 export function getRealOrForwardedIp(req) {
+    // 只有配置的代理能声明客户端 IP，防止直连请求伪造头部绕过登录限流。
+    const trustedProxies = filterValidIpPatterns(getConfigValue('forwardedHeaders.trustedProxies', ['127.0.0.1', '::1']));
+    const peer = getIpFromRequest(req);
+    if (!trustedProxies.some(pattern => ipMatching.matches(peer, ipMatching.getMatch(pattern)))) return undefined;
     const xRealIpEnabled = !!getConfigValue('forwardedHeaders.xRealIp', true, 'boolean');
     const cfConnectingIpEnabled = !!getConfigValue('forwardedHeaders.cfConnectingIp', false, 'boolean');
     const xForwardedForEnabled = !!getConfigValue('forwardedHeaders.xForwardedFor', true, 'boolean');

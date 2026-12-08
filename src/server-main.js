@@ -16,7 +16,6 @@ import cookieSession from 'cookie-session';
 import multer from 'multer';
 import responseTime from 'response-time';
 import helmet from 'helmet';
-import bodyParser from 'body-parser';
 
 // local library imports
 import './fetch-patch.js';
@@ -53,6 +52,7 @@ import cacheBuster from './middleware/cacheBuster.js';
 import corsProxyMiddleware from './middleware/corsProxy.js';
 import hostWhitelistMiddleware from './middleware/hostWhitelist.js';
 import userCssMiddleware from './middleware/userCss.js';
+import requestBodyMiddleware from './middleware/requestBody.js';
 import {
     getVersion,
     color,
@@ -104,14 +104,19 @@ http.globalAgent = new http.Agent({ keepAlive: cliArgs.enableKeepAlive });
 https.globalAgent = new https.Agent({ keepAlive: cliArgs.enableKeepAlive });
 
 const app = express();
+app.disable('x-powered-by');
+
+// 在 CORS、请求体解析和会话处理前拒绝未授权来源，避免扫描请求消耗大正文解析资源。
+if (cliArgs.whitelistMode) {
+    app.use(await getWhitelistMiddleware());
+}
+app.use(hostWhitelistMiddleware);
+
 app.use(helmet({
     contentSecurityPolicy: false,
 }));
 app.use(compression());
 app.use(responseTime());
-
-app.use(bodyParser.json({ limit: '500mb' }));
-app.use(bodyParser.urlencoded({ extended: true, limit: '500mb' }));
 
 // CORS Settings //
 const corsEnabled = getConfigValue('cors.enabled', true, 'boolean');
@@ -144,13 +149,6 @@ if (corsEnabled) {
 if (cliArgs.listen && cliArgs.basicAuthMode) {
     app.use(basicAuthMiddleware);
 }
-
-if (cliArgs.whitelistMode) {
-    const whitelistMiddleware = await getWhitelistMiddleware();
-    app.use(whitelistMiddleware);
-}
-
-app.use(hostWhitelistMiddleware);
 
 if (cliArgs.listen) {
     app.use(accessLoggerMiddleware());
@@ -213,6 +211,9 @@ if (!cliArgs.disableCsrf) {
 }
 
 // Static files
+// 先验证来源、会话与 CSRF，再解析正文；匿名登录请求使用较小的上限。
+app.use(requestBodyMiddleware);
+
 // AIBAR's complex-card runtime reuses the native ST frontend. The dedicated
 // entry point keeps production proxies from exposing `/` while preserving the
 // same authenticated account and API origin.

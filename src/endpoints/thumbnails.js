@@ -10,6 +10,7 @@ import { imageSize as sizeOf } from 'image-size';
 import { getConfigValue, invalidateFirefoxCache } from '../util.js';
 import { getThumbnailResolution, isAnimatedWebP, isAnimatedApng, thumbnailDimensions as dimensions } from './image-metadata.js';
 import { ResizeStrategy } from '@jimp/plugin-resize';
+import { ensureCharacterCover } from '../aibar-character-covers.js';
 
 export const publicRouter = express.Router();
 export const apiRouter = express.Router();
@@ -256,6 +257,23 @@ publicRouter.get('/', async function (request, response) {
 
         const file = sanitize(rawFile);
         if (file !== rawFile) return response.sendStatus(403);
+
+        // AIBAR cards need a cover-sized preview; keep the original tiny avatar path for chat UI.
+        if (type === 'avatar' && request.query.size === 'cover') {
+            try {
+                const cover = await ensureCharacterCover(request.user.directories, file);
+                response.setHeader('Content-Type', 'image/webp');
+                // Same URL can refer to a newly edited card or a different logged-in account.
+                response.setHeader('Cache-Control', 'private, no-cache');
+                response.setHeader('Vary', 'Cookie');
+                return response.sendFile(cover);
+            } catch (error) {
+                if (error.code === 'ENOENT') return response.sendStatus(404);
+                if (error.status === 503) return response.sendStatus(503);
+                // Never fall back to the multi-megabyte PNG containing the full card payload.
+                return response.sendStatus(500);
+            }
+        }
 
         const serveOriginal = () => {
             const folder = getOriginalFolder(request.user.directories, type);

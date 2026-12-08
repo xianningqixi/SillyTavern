@@ -54,6 +54,7 @@ import { router as volcengineRouter } from './endpoints/volcengine.js';
 import { router as aibarRouter } from './endpoints/aibar.js';
 import { router as aibarCommunityRouter } from './endpoints/aibar-community.js';
 import { router as aibarModelsRouter } from './endpoints/aibar-models.js';
+import { router as aibarImageRouter } from './endpoints/aibar-image-generation.js';
 import { router as aibarTelegramRouter } from './endpoints/aibar-telegram.js';
 import { applyAibarProviderGuards } from './aibar-guards.js';
 
@@ -230,6 +231,7 @@ export function setupPrivateEndpoints(app, cliArgs = globalThis.COMMAND_LINE_ARG
         app.use('/api/aibar', aibarRouter);
         app.use('/api/aibar', aibarCommunityRouter);
         app.use('/api/aibar', aibarModelsRouter);
+        app.use('/api/aibar', aibarImageRouter);
         app.use('/api/aibar', aibarTelegramRouter);
     }
 }

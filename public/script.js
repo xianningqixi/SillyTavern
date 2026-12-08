@@ -12,6 +12,8 @@ import {
 } from './lib.js';
 
 import { humanizedDateTime, favsToHotswap, getMessageTimeStamp, dragElement, isMobile, initRossMods } from './scripts/RossAscends-mods.js';
+import { aibarSharedModel, prepareAibarRuntimeSettings } from './scripts/aibar-shared-model.js';
+import { mountAibarCompatibilityDisplay } from './scripts/aibar-compat-display.js';
 import { userStatsHandler, statMesProcess, initStats } from './scripts/stats.js';
 import {
     generateKoboldWithStreaming,
@@ -49,6 +51,8 @@ import {
     initWorldInfo,
     charUpdatePrimaryWorld,
     charSetAuxWorlds,
+    worldInfoCache,
+    convertCharacterBook,
 } from './scripts/world-info.js';
 
 import {
@@ -689,12 +693,14 @@ export async function pingServer() {
 }
 
 const AIBAR_ST_COMPAT_APPROVAL_PREFIX = 'aibar.st-compat.approval.';
+let cleanupAibarCompatibilityDisplay;
 
 function isSafeAibarReturnPath(value) {
     return typeof value === 'string' && value.startsWith('/') && !value.startsWith('//');
 }
 
 function renderAibarCompatibilityBanner({ returnTo = '/aibar/', blocked = false, detail = '' } = {}) {
+    cleanupAibarCompatibilityDisplay?.();
     document.body.classList.add('aibar-compat-mode');
     document.getElementById('aibar-compat-banner')?.remove();
 
@@ -719,7 +725,13 @@ function renderAibarCompatibilityBanner({ returnTo = '/aibar/', blocked = false,
     back.addEventListener('click', () => window.location.assign(isSafeAibarReturnPath(returnTo) ? returnTo : '/aibar/'));
 
     banner.append(copy, back);
-    document.body.appendChild(banner);
+    (document.getElementById('sheld') || document.body).prepend(banner);
+    if (!blocked) {
+        cleanupAibarCompatibilityDisplay = mountAibarCompatibilityDisplay(banner, {
+            storage: accountStorage,
+            cardKey: characters[this_chid]?.avatar,
+        });
+    }
 }
 
 function getAibarCompatibilityApproval({ consume = false } = {}) {
@@ -788,13 +800,47 @@ async function applyAibarCompatibilityHandoff() {
         return;
     }
 
+    // 旧的本机 TG 网页入口拥有自己的模型桥接，只处理显式携带 modelId 的 AIBAR 交接。
+    if (Object.hasOwn(approval, 'modelId')) {
+        try {
+            const model = await aibarSharedModel.initialize(approval.modelId, getRequestHeaders());
+            oai_settings.chat_completion_source = model.source;
+            oai_settings.custom_model = model.model;
+            $('#chat_completion_source').val(model.source).trigger('change');
+            oai_settings.openai_max_tokens = model.maxTokens;
+            // 新账号的 ST 默认上下文只有 4095，不能让输出预算占满整个上下文。
+            oai_settings.openai_max_context = Math.max(oai_settings.openai_max_context, model.maxTokens + 4096);
+            oai_settings.n = 1;
+            oai_settings.function_calling = false;
+            $('#main_api').val('openai');
+            changeMainAPI('openai');
+            setOnlineStatus(`AIBAR · ${model.name}`);
+        } catch (error) {
+            setActiveCharacter(null);
+            setActiveGroup(null);
+            setOnlineStatus('no_connection');
+            renderAibarCompatibilityBanner({ blocked: true, returnTo: approval.returnTo, detail: error.message });
+            return;
+        }
+        await unshallowCharacter(characterId);
+        const card = characters[characterId];
+        // 缺少外置文件的内嵌世界书直接交给 ST 原生触发器，不覆盖用户已导入的世界书。
+        if (card.data?.character_book?.entries?.length && !world_names.includes(card.data.extensions?.world)) {
+            const name = `AIBAR embedded ${card.avatar}`;
+            (card.data.extensions ||= {}).world = name;
+            worldInfoCache.set(name, convertCharacterBook(card.data.character_book));
+            if (!world_names.includes(name)) world_names.push(name);
+        }
+    }
     characters[characterId].chat = approval.chat;
+    // 启动时可能已选择同一角色；交接必须加载指定存档。
+    setCharacterId(undefined);
     await selectCharacterById(characterId, { switchMenu: false });
     setActiveCharacter(characters[characterId]);
     saveSettingsDebounced();
     renderAibarCompatibilityBanner({
         returnTo: approval.returnTo,
-        detail: `正在运行「${characters[characterId].name}」`,
+        detail: `正在运行「${characters[characterId].name}」${aibarSharedModel.model ? ` · 共享模型：${aibarSharedModel.model.name}` : ''}`,
     });
     window.history.replaceState({}, '', '/st-compat/');
 }
@@ -8042,6 +8088,10 @@ export async function getSettings(initLoaderHandle = null) {
         $('#amount_gen_counter').val(amount_gen);
 
         //Load which API we are using
+        if (Object.hasOwn(getAibarCompatibilityApproval() || {}, 'modelId')) {
+            // 不启动账号遗留渠道的自动连接，以免其异步状态覆盖共享模型的就绪状态。
+            settings.main_api = 'openai';
+        }
         if (settings.main_api == undefined) {
             settings.main_api = 'kobold';
         }
@@ -8072,6 +8122,12 @@ export async function getSettings(initLoaderHandle = null) {
         initMacros();
 
         if (data.enable_extensions) {
+            // 必须在扩展初始化前交接逐卡授权；酒馆助手会在初始化时复制配置。
+            const approval = getAibarCompatibilityApproval();
+            prepareAibarRuntimeSettings(settings, approval && {
+                ...approval,
+                characterName: DOMPurify.sanitize(approval.characterName || ''),
+            });
             const enableAutoUpdate = Boolean(data.enable_extensions_auto_update);
             const isVersionChanged = settings.currentVersion !== currentVersion;
             await loadExtensionSettings(settings, isVersionChanged, enableAutoUpdate);

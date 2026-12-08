@@ -26,6 +26,8 @@ import { getChatInfo } from './chats.js';
 import { ByafParser } from '../byaf.js';
 import { CharXParser, persistCharXAssets } from '../charx.js';
 import cacheBuster from '../middleware/cacheBuster.js';
+import { characterContentHash, toAibarCharacterSummary } from '../aibar-character-summary.js';
+import { characterIntros } from '../aibar-character-intros.js';
 
 // With 100 MB limit it would take roughly 3000 characters to reach this limit
 const memoryCacheCapacity = getConfigValue('performance.memoryCacheCapacity', '100mb');
@@ -35,6 +37,8 @@ const isAndroid = process.platform === 'android';
 // Use shallow character data for the character list
 const useShallowCharacters = !!getConfigValue('performance.lazyLoadCharacters', false, 'boolean');
 const useDiskCache = !!getConfigValue('performance.useDiskCache', true, 'boolean');
+// Separate small summaries from the much larger PNG/JSON cache. File stats invalidate edits.
+const aibarSummaryCache = new MemoryLimitedMap('16mb');
 
 class DiskCache {
     /**
@@ -402,11 +406,28 @@ const toShallow = (character) => {
  * @param  {import('../users.js').UserDirectoryList} directories User directories
  * @param  {object} options Options for the character processing
  * @param  {boolean} options.shallow If true, only return the core character's metadata
+ * @param  {boolean} [options.summary] Return an AIBAR list summary
+ * @param  {boolean} [options.fingerprint] Include the content identity in a full AIBAR card
  * @return {Promise<object>}     A Promise that resolves when the character processing is done.
  */
-const processCharacter = async (item, directories, { shallow }) => {
+const processCharacter = async (item, directories, { shallow, summary = false, fingerprint = false }) => {
     try {
         const imgFile = path.join(directories.characters, item);
+        const charStat = fs.statSync(imgFile);
+        const cacheKey = JSON.stringify([imgFile, charStat.size, charStat.mtimeMs, charStat.ctimeMs]);
+        const chatsDirectory = path.join(directories.chats, item.replace('.png', ''));
+        const { chatSize, dateLastChat } = calculateChatSize(chatsDirectory);
+        const withIntro = character => ({
+            ...character,
+            browse_summary: characterIntros.get(character.content_hash, async () => {
+                const data = await readCharacterData(imgFile);
+                return getCharaCardV2(JSON.parse(data), directories, false);
+            }),
+        });
+        const cached = summary && aibarSummaryCache.get(cacheKey);
+        if (cached) {
+            return withIntro({ ...JSON.parse(cached), chat_size: chatSize, date_last_chat: dateLastChat });
+        }
         const imgData = await readCharacterData(imgFile);
         if (imgData === undefined) throw new Error('Failed to read character file');
 
@@ -414,15 +435,20 @@ const processCharacter = async (item, directories, { shallow }) => {
         jsonObject.avatar = item;
         const character = jsonObject;
         character.json_data = imgData;
-        const charStat = fs.statSync(path.join(directories.characters, item));
         character.date_added = charStat.ctimeMs;
         character.create_date = jsonObject.create_date || new Date(Math.round(charStat.ctimeMs)).toISOString();
-        const chatsDirectory = path.join(directories.chats, item.replace('.png', ''));
-
-        const { chatSize, dateLastChat } = calculateChatSize(chatsDirectory);
         character.chat_size = chatSize;
         character.date_last_chat = dateLastChat;
         character.data_size = calculateDataSize(jsonObject?.data);
+        if (summary) {
+            const result = toAibarCharacterSummary(character);
+            aibarSummaryCache.set(cacheKey, JSON.stringify(result));
+            return withIntro(result);
+        }
+        if (fingerprint) {
+            character.content_hash = characterContentHash(character);
+            return withIntro(character);
+        }
         return shallow ? toShallow(character) : character;
     } catch (err) {
         console.error(`Could not process character: ${item}`);
@@ -1472,7 +1498,10 @@ router.post('/all', async function (request, response) {
     try {
         const files = fs.readdirSync(request.user.directories.characters);
         const pngFiles = files.filter(file => file.endsWith('.png'));
-        const processingPromises = pngFiles.map(file => processCharacter(file, request.user.directories, { shallow: useShallowCharacters }));
+        const processingPromises = pngFiles.map(file => processCharacter(file, request.user.directories, {
+            shallow: useShallowCharacters,
+            summary: request.body?.format === 'aibar-summary',
+        }));
         const data = (await Promise.all(processingPromises)).filter(c => c.name);
         return response.send(data);
     } catch (err) {
@@ -1492,7 +1521,10 @@ router.post('/get', validateAvatarUrlMiddleware, async function (request, respon
             return response.sendStatus(404);
         }
 
-        const data = await processCharacter(item, request.user.directories, { shallow: false });
+        const data = await processCharacter(item, request.user.directories, {
+            shallow: false,
+            fingerprint: request.body.format === 'aibar',
+        });
 
         return response.send(data);
     } catch (err) {

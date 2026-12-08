@@ -58,6 +58,9 @@ ssl:
 # -- SECURITY CONFIGURATION --
 # Toggle whitelist mode
 whitelistMode: true
+# Close rejected connections without returning an identifying HTTP error page.
+# This does not replace a network firewall: TCP port scans can still see the listener.
+whitelistSilentDrop: false
 # When enabled, whitelist will also verify IP in headers enabled in `forwardedHeaders` section.
 enableForwardedWhitelist: true
 # Whitelist of allowed IP addresses
@@ -201,12 +204,31 @@ rateLimiting:
 # Set to true to enable support for real IPs in certain request headers for features like IP whitelisting, rate limiting and access logging.
 # Only change if you are sure that you use a correctly configured reverse proxy, otherwise this may lead to IP spoofing.
 forwardedHeaders:
+  # Only these directly connected proxies may supply client IP headers.
+  trustedProxies:
+    - 127.0.0.1
+    - ::1
   # X-Real-IP header (common with Nginx and Caddy)
   xRealIp: true
   # X-Forwarded-For header (common with many proxies, but may contain multiple IPs - only the first one will be used)
   xForwardedFor: true
   # CF-Connecting-IP header (used by Cloudflare Tunnels)
   cfConnectingIp: false
+
+# AIBAR account creation. Disabling also blocks invite-based public registration.
+aibar:
+  registrationEnabled: true
+  discordImport:
+    # Process-wide download/attachment slots (1-16). Import and publish commits stay serialized.
+    fetchConcurrency: 8
+  # Shared OpenAI-compatible image generation. API key stays in the owner's
+  # api_key_aibar_image secret; endpoint/model cannot be overridden by clients.
+  imageGeneration:
+    enabled: false
+    ownerHandle: default-user
+    # /v1 base URL, or a full /images/generations or /chat/completions endpoint.
+    baseUrl: ""
+    model: ""
 
 ## BACKUP CONFIGURATION
 backups:

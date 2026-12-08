@@ -10,6 +10,7 @@ import { callGenericPopup, Popup, POPUP_TYPE } from './popup.js';
 import { groups, selected_group } from './group-chats.js';
 import { humanizedDateTime } from './RossAscends-mods.js';
 import { deleteMediaFromServer } from './chats.js';
+import { localizeTabLinks } from './local-tabs.js';
 
 const BG_METADATA_KEY = 'custom_background';
 const LIST_METADATA_KEY = 'chat_backgrounds';
@@ -1858,6 +1859,7 @@ export function initBackgrounds() {
         });
     });
 
+    localizeTabLinks(document.getElementById('bg_tabs'));
     $('#bg_tabs').tabs();
     $('#bg_tabs').on('tabsactivate', () => updateGroupFolderControlsVisibility());
     updateGroupFolderControlsVisibility();

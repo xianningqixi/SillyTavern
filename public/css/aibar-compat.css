@@ -1,15 +1,14 @@
 body.aibar-compat-mode #aibar-compat-banner {
-    position: fixed;
-    z-index: 10050;
-    top: max(8px, env(safe-area-inset-top));
-    left: 50%;
+    position: relative;
+    flex: 0 0 auto;
     display: flex;
-    width: min(680px, calc(100dvw - 24px));
+    width: calc(100% - 12px);
     min-height: 38px;
-    transform: translateX(-50%);
+    margin: 6px auto;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    flex-wrap: wrap;
+    gap: 6px 12px;
     padding: 7px 8px 7px 12px;
     border: 1px solid color-mix(in srgb, var(--SmartThemeBorderColor) 75%, transparent);
     border-radius: 8px;
@@ -25,6 +24,7 @@ body.aibar-compat-mode #aibar-compat-banner[data-state="blocked"] {
 }
 
 #aibar-compat-banner .aibar-compat-copy {
+    flex: 1;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -40,20 +40,90 @@ body.aibar-compat-mode #aibar-compat-banner[data-state="blocked"] {
     opacity: 0.72;
 }
 
-#aibar-compat-banner .aibar-compat-back {
+#aibar-compat-banner button,
+#aibar-compat-banner select {
     flex: 0 0 auto;
-    min-height: 30px;
+    min-height: 34px;
     padding: 4px 10px;
     border: 1px solid color-mix(in srgb, var(--SmartThemeBodyColor) 25%, transparent);
     border-radius: 6px;
     background: color-mix(in srgb, var(--SmartThemeBodyColor) 10%, transparent);
     color: inherit;
     cursor: pointer;
+    font: inherit;
 }
 
-#aibar-compat-banner .aibar-compat-back:hover {
+#aibar-compat-banner button:hover {
     background: color-mix(in srgb, var(--SmartThemeBodyColor) 18%, transparent);
 }
+
+#aibar-compat-banner button:focus-visible,
+#aibar-compat-banner select:focus-visible {
+    outline: 2px solid var(--SmartThemeQuoteColor, #8ac9ff);
+    outline-offset: 2px;
+}
+
+#aibar-compat-banner button:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+.aibar-display-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    flex-basis: 100%;
+}
+
+.aibar-display-controls label { white-space: nowrap; }
+.aibar-display-percent { min-width: 60px; font-variant-numeric: tabular-nums; }
+.aibar-display-hint { font-size: 12px; opacity: 0.65; }
+
+/* 兼容卡使用更宽的空间；不改动用户原来的 ST 主题和简版聊天设置。 */
+body.aibar-compat-mode[data-aibar-compat-width="standard"] #sheld { width: min(900px, 96vw) !important; }
+body.aibar-compat-mode[data-aibar-compat-width="wide"] #sheld { width: min(1600px, 96vw) !important; }
+body.aibar-compat-mode[data-aibar-compat-width="full"] #sheld { width: calc(100vw - 12px) !important; }
+body.aibar-compat-mode #chat { min-height: 0; }
+body.aibar-compat-mode .mes_block { min-width: 0; }
+
+body.aibar-compat-mode .aibar-card-surface {
+    max-width: 100%;
+    max-height: max(240px, calc(100dvh - 240px));
+    overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: auto;
+}
+
+body.aibar-compat-mode iframe.aibar-card-frame {
+    display: block;
+    width: var(--aibar-frame-width, 100%) !important;
+    max-width: none !important;
+    zoom: var(--aibar-card-zoom, 1);
+}
+
+body.aibar-compat-mode iframe.aibar-fixed-viewport {
+    height: var(--aibar-frame-height, 70dvh) !important;
+    min-height: 240px;
+}
+
+body.aibar-compat-mode.aibar-card-expanded #sheld,
+body.aibar-compat-mode #sheld:fullscreen {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100% !important;
+    height: 100dvh !important;
+    max-height: 100dvh !important;
+    z-index: 4000;
+    background: var(--SmartThemeChatTintColor, #171717);
+}
+
+body.aibar-card-expanded #chat > .mes:not(.aibar-focused-message),
+body.aibar-card-expanded .aibar-focused-message > .mesAvatarWrapper { display: none; }
+body.aibar-card-expanded .aibar-focused-message { padding: 0 6px; }
+body.aibar-card-expanded .aibar-focused-message .mes_block { padding-left: 0; }
+body.aibar-card-expanded .aibar-focused-message .mes_text { padding-right: 0; }
+body.aibar-card-expanded .aibar-card-surface { max-height: max(240px, calc(100dvh - 190px)); }
 
 @media (max-width: 520px) {
     body.aibar-compat-mode #aibar-compat-banner {
@@ -67,4 +137,6 @@ body.aibar-compat-mode #aibar-compat-banner[data-state="blocked"] {
     #aibar-compat-banner .aibar-compat-detail {
         display: none;
     }
+
+    .aibar-display-hint { flex-basis: 100%; }
 }

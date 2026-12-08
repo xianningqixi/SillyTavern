@@ -52,9 +52,11 @@ async function addDockerHostsToWhitelist() {
 
 /**
  * Returns a middleware function that checks if the client IP is in the whitelist.
+ * @param {object} [options] Rejection behavior
+ * @param {boolean} [options.silentDrop] Close denied sockets without an HTTP response
  * @returns {Promise<import('express').RequestHandler>} Promise that resolves to the middleware function
  */
-export default async function getWhitelistMiddleware() {
+export default async function getWhitelistMiddleware({ silentDrop = getConfigValue('whitelistSilentDrop', false, 'boolean') } = {}) {
     const forbiddenWebpage = Handlebars.compile(
         safeReadFileSync(path.join(globalThis.DATA_ROOT, '_errors', 'forbidden-by-whitelist.html')) ?? '',
     );
@@ -64,6 +66,8 @@ export default async function getWhitelistMiddleware() {
     ];
 
     await addDockerHostsToWhitelist();
+    let lastDeniedLog = 0;
+    let suppressedDenials = 0;
 
     return function (req, res, next) {
         const clientIp = getIpFromRequest(req);
@@ -84,6 +88,19 @@ export default async function getWhitelistMiddleware() {
         if (!isIPInWhitelist(whitelist, clientIp)
             || (forwardedIp && !isIPInWhitelist(whitelist, forwardedIp))
         ) {
+            if (silentDrop) {
+                // 不返回站点指纹，也不让扫描通过 User-Agent 污染或淹没日志。
+                const now = Date.now();
+                if (now - lastDeniedLog >= 30_000) {
+                    console.warn(`Blocked non-whitelisted connection from ${clientIp} (${suppressedDenials} additional attempts suppressed)`);
+                    lastDeniedLog = now;
+                    suppressedDenials = 0;
+                } else {
+                    suppressedDenials += 1;
+                }
+                req.socket.destroy();
+                return;
+            }
             // Log the connection attempt with real IP address
             const ipDetails = forwardedIp
                 ? `${clientIp} (forwarded from ${forwardedIp})`

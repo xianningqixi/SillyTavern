@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import readline from 'node:readline';
 import process from 'node:process';
@@ -453,8 +454,10 @@ class IntegrityMismatchError extends Error {
  * @param {string} handle The users handle, passed to getBackupFunction.
  * @param {string} cardName Passed to backupChat.
  * @param {string} backupDirectory Passed to backupChat.
+ * @param {string} [expectedRevision] Optional SHA-256 revision returned by a strict snapshot read.
+ * @returns {Promise<string>} Revision of the saved JSONL.
  */
-export async function trySaveChat(chatData, filePath, skipIntegrityCheck = false, handle, cardName, backupDirectory) {
+export async function trySaveChat(chatData, filePath, skipIntegrityCheck = false, handle, cardName, backupDirectory, expectedRevision) {
     const jsonlData = chatData?.map(m => JSON.stringify(m)).join('\n');
 
     const doIntegrityCheck = (checkIntegrity && !skipIntegrityCheck);
@@ -463,8 +466,32 @@ export async function trySaveChat(chatData, filePath, skipIntegrityCheck = false
     if (chatIntegritySlug && !await checkChatIntegrity(filePath, chatIntegritySlug)) {
         throw new IntegrityMismatchError(`Chat integrity check failed for "${filePath}". The expected integrity slug was "${chatIntegritySlug}".`);
     }
+    // 版本比较与同步写入之间不能 await；上方完整性检查完成后再比较，防止覆盖网页的新消息。
+    if (expectedRevision !== undefined && expectedRevision !== getChatSnapshot(filePath).revision) {
+        throw new ChatRevisionConflictError();
+    }
     tryWriteFileSync(filePath, jsonlData);
     getBackupFunction(handle)(backupDirectory, cardName, jsonlData);
+    return chatRevision(jsonlData);
+}
+
+export class ChatRevisionConflictError extends Error {}
+
+function chatRevision(text) {
+    return crypto.createHash('sha256').update(text).digest('hex');
+}
+
+export function getChatSnapshot(filePath) {
+    let text = '';
+    try {
+        text = fs.readFileSync(filePath, 'utf8');
+    } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+    }
+    return {
+        chat: text.split('\n').filter(line => line.trim()).map(line => JSON.parse(line)),
+        revision: chatRevision(text),
+    };
 }
 
 router.post('/save', validateAvatarUrlMiddleware, async function (request, response) {
@@ -472,6 +499,10 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
         const handle = request.user.profile.handle;
         const cardName = String(request.body.avatar_url).replace('.png', '');
         const chatData = request.body.chat;
+        const expectedRevision = request.body.expected_revision;
+        if (expectedRevision !== undefined && (typeof expectedRevision !== 'string' || !/^[a-f0-9]{64}$/.test(expectedRevision))) {
+            return response.status(400).send({ error: 'Invalid chat revision.' });
+        }
         const chatFileName = `${String(request.body.file_name)}.jsonl`;
         const chatFilePath = path.join(request.user.directories.chats, cardName, sanitize(chatFileName));
         if (!isPathUnderParent(request.user.directories.chats, chatFilePath)) {
@@ -479,12 +510,15 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
         }
 
         if (Array.isArray(chatData)) {
-            await trySaveChat(chatData, chatFilePath, request.body.force, handle, cardName, request.user.directories.backups);
-            return response.send({ ok: true });
+            const revision = await trySaveChat(chatData, chatFilePath, request.body.force, handle, cardName, request.user.directories.backups, expectedRevision);
+            return response.send({ ok: true, revision });
         } else {
             return response.status(400).send({ error: 'The request\'s body.chat is not an array.' });
         }
     } catch (error) {
+        if (error instanceof ChatRevisionConflictError) {
+            return response.status(409).send({ error: 'Chat changed since it was loaded.' });
+        }
         if (error instanceof IntegrityMismatchError) {
             console.error(error.message);
             return response.status(400).send({ error: 'integrity' });
@@ -542,20 +576,22 @@ router.post('/get', validateAvatarUrlMiddleware, function (request, response) {
         //if no chat dir for the character is found, make one with the character name
         if (!chatDirExists) {
             fs.mkdirSync(directoryPath);
-            return response.send({});
+            if (!request.body.with_revision) return response.send({});
         }
 
         if (!request.body.file_name) {
+            if (request.body.with_revision) return response.status(400).send({ error: 'file_name is required.' });
             return response.send({});
         }
 
         const chatFileName = `${String(request.body.file_name)}.jsonl`;
         const chatFilePath = path.join(directoryPath, sanitize(chatFileName));
 
+        if (request.body.with_revision) return response.send(getChatSnapshot(chatFilePath));
         return response.send(request.body.strict ? getChatDataStrict(chatFilePath) : getChatData(chatFilePath));
     } catch (error) {
         console.error(error);
-        if (request.body.strict) {
+        if (request.body.strict || request.body.with_revision) {
             return response.status(500).send({ error: 'Unable to read the requested chat safely.' });
         }
         return response.send({});

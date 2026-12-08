@@ -52,7 +52,15 @@ function registrationView(row) {
     };
 }
 
+router.get('/config', (_request, response) => {
+    response.setHeader('Cache-Control', 'no-store');
+    return response.json({ registrationEnabled: getConfigValue('aibar.registrationEnabled', true, 'boolean') });
+});
+
 router.post('/register', async (request, response) => {
+    if (!getConfigValue('aibar.registrationEnabled', true, 'boolean')) {
+        return response.status(403).json({ error: '注册已关闭，请使用已有账号登录' });
+    }
     let directClaim = null;
     let provisionedAccount = null;
     let directFinalized = false;

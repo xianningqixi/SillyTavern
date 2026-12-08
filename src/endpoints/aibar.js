@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 import express from 'express';
+import fetch from 'node-fetch';
 import sanitize from 'sanitize-filename';
 import { sync as writeFileSyncAtomic } from 'write-file-atomic';
 import { readSettingsFile } from '../aibar-settings.js';
@@ -72,16 +73,17 @@ export function validateDiscordAttachmentUrl(value) {
     return url;
 }
 
-export async function fetchDiscordAttachment(value) {
+// node-fetch follows the configured HTTP(S) global agent; native fetch bypasses ST's request proxy.
+export async function fetchDiscordAttachment(value, fetchImpl = fetch) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), DISCORD_ATTACHMENT_TIMEOUT_MS);
+    let upstream;
 
     try {
         let url = validateDiscordAttachmentUrl(value);
-        let upstream;
 
         for (let redirects = 0; redirects <= DISCORD_ATTACHMENT_MAX_REDIRECTS; redirects += 1) {
-            upstream = await fetch(url, {
+            upstream = await fetchImpl(url, {
                 redirect: 'manual',
                 signal: controller.signal,
                 headers: { Accept: 'application/octet-stream,image/png,application/json,text/yaml' },
@@ -92,19 +94,19 @@ export async function fetchDiscordAttachment(value) {
                 throw new DiscordImportFetchError('Discord attachment redirected too many times', 502);
             }
             const location = upstream.headers.get('location');
-            await upstream.body?.cancel();
+            upstream.body?.destroy();
             if (!location) throw new DiscordImportFetchError('Discord attachment redirect is invalid', 502);
             url = validateDiscordAttachmentUrl(new URL(location, url).toString());
         }
 
         if (!upstream?.ok) {
-            await upstream?.body?.cancel();
+            upstream?.body?.destroy();
             throw new DiscordImportFetchError(`Discord attachment download failed (HTTP ${upstream?.status || 502})`, 502);
         }
 
         const declaredSize = Number(upstream.headers.get('content-length') || 0);
         if (Number.isFinite(declaredSize) && declaredSize > DISCORD_ATTACHMENT_MAX_BYTES) {
-            await upstream.body?.cancel();
+            upstream.body?.destroy();
             throw new DiscordImportFetchError('Discord attachment exceeds the 64 MB limit', 413);
         }
         if (!upstream.body) throw new DiscordImportFetchError('Discord attachment response is empty', 502);
@@ -131,6 +133,7 @@ export async function fetchDiscordAttachment(value) {
         if (error instanceof DiscordImportFetchError) throw error;
         throw new DiscordImportFetchError('Unable to download Discord attachment', 502);
     } finally {
+        upstream?.body?.destroy();
         clearTimeout(timeout);
     }
 }

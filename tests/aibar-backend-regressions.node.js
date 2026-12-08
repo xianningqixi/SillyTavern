@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { after, test } from 'node:test';
 
 import Database from 'better-sqlite3';
@@ -48,8 +49,8 @@ const [
     modelsModule,
     publicModule,
     { router: communityRouter },
-    { router: aibarRouter, validateDiscordAttachmentUrl },
-    { getChatDataStrict },
+    { router: aibarRouter, validateDiscordAttachmentUrl, fetchDiscordAttachment },
+    { getChatDataStrict, getChatSnapshot, trySaveChat, ChatRevisionConflictError },
     { isCsrfProtectionDisabled, setupPrivateEndpoints },
     { getClaudeApiConfig, generateChatCompletion },
     { createUserRateLimiter },
@@ -88,10 +89,222 @@ const {
     untrackActiveReservation,
     validateGenerationMessages,
 } = modelsModule;
-const { charaFormatData } = await import('../src/endpoints/characters.js');
+const { charaFormatData, router: charactersRouter } = await import('../src/endpoints/characters.js');
 const { router: settingsRouter } = await import('../src/endpoints/settings.js');
 const { toKey } = await import('../src/users.js');
 const { normalizeRegistrationHandle, registrationRateLimitKey } = publicModule;
+
+async function sharedImageFixture(context, options = {}) {
+    const { default: express } = await import('express');
+    const { createSharedImageRouter } = await import('../src/endpoints/aibar-image-generation.js');
+    const app = express();
+    app.use(express.json());
+    app.use((request, _response, next) => {
+        if (request.headers['x-test-user']) request.user = { profile: { handle: request.headers['x-test-user'], admin: false } };
+        next();
+    });
+    app.use(createSharedImageRouter({
+        resolveProvider: async () => ({ url: 'https://trusted.example/v1/images/generations', key: 'private-image-test-key', model: 'qwen-image-2.1' }),
+        ...options,
+    }));
+    const server = http.createServer(app);
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    context.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+    return async (pathname, body, user = 'ordinary-image-user') => {
+        const response = await fetch(`http://127.0.0.1:${server.address().port}${pathname}`, {
+            method: body === undefined ? 'GET' : 'POST',
+            headers: { 'Content-Type': 'application/json', ...(user ? { 'X-Test-User': user } : {}) },
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        });
+        const text = await response.text();
+        return { status: response.status, text, body: text.startsWith('{') ? JSON.parse(text) : null };
+    };
+}
+
+const imageTestPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9+0AAAAASUVORK5CYII=';
+
+test('shared images are available to ordinary accounts without exposing or accepting credentials', async context => {
+    let upstreamCalls = 0;
+    const send = await sharedImageFixture(context, { fetchImpl: async (url, options) => {
+        upstreamCalls += 1;
+        assert.equal(url, 'https://trusted.example/v1/images/generations');
+        assert.equal(options.redirect, 'error');
+        assert.equal(options.headers.Authorization, 'Bearer private-image-test-key');
+        assert.deepEqual(JSON.parse(options.body), { model: 'qwen-image-2.1', prompt: 'a cat', size: '1024x1024', n: 1, response_format: 'b64_json' });
+        return new Response(JSON.stringify({ data: [{ b64_json: imageTestPng }], internalKey: 'must-not-leak' }));
+    } });
+    assert.equal((await send('/images/config', undefined, '')).status, 403);
+    assert.equal((await send('/images/generate', { prompt: 'a cat' }, '')).status, 403);
+    const config = await send('/images/config');
+    assert.equal(config.status, 200);
+    assert.equal(config.body.model, 'qwen-image-2.1');
+    assert.doesNotMatch(config.text, /trusted|private|key|url/i);
+    for (const body of [{ prompt: '' }, { prompt: 'a cat', size: '99999x99999' }, { prompt: 'a cat', reverse_proxy: 'http://attacker.invalid' }, { prompt: 'a cat', model: 'another-model' }, { prompt: 'a cat', api_key: 'override' }]) {
+        assert.equal((await send('/images/generate', body, 'invalid-image-user')).status, 400);
+    }
+    assert.equal(upstreamCalls, 0);
+    const generated = await send('/images/generate', { prompt: 'a cat' });
+    assert.equal(generated.status, 200);
+    assert.equal(generated.body.image, imageTestPng);
+    assert.equal(generated.body.width, 1);
+    assert.equal(generated.body.format, 'png');
+    assert.doesNotMatch(generated.text, /private|must-not-leak|trusted/);
+    assert.equal(upstreamCalls, 1);
+});
+
+test('shared image URLs preserve complete chat endpoints and normalize image base URLs', async () => {
+    const { resolveSharedImageUrl } = await import('../src/endpoints/aibar-image-generation.js');
+    assert.equal(resolveSharedImageUrl('https://trusted.example/deployment/v1/'), 'https://trusted.example/deployment/v1/images/generations');
+    assert.equal(resolveSharedImageUrl('https://trusted.example/v1/images/generations/'), 'https://trusted.example/v1/images/generations');
+    assert.equal(resolveSharedImageUrl('https://trusted.example/deployment/v1/chat/completions/'), 'https://trusted.example/deployment/v1/chat/completions');
+    for (const url of ['file:///etc/passwd', 'https://user:pass@trusted.example/v1', 'https://trusted.example/v1?key=secret', 'https://trusted.example/v1#fragment']) {
+        assert.equal(resolveSharedImageUrl(url), null);
+    }
+});
+
+test('shared chat image generation sends messages and decodes inline image content', async context => {
+    const send = await sharedImageFixture(context, {
+        resolveProvider: async () => ({ url: 'https://trusted.example/deployment/v1/chat/completions', key: 'private-image-test-key', model: 'Qwen-Image-2.1' }),
+        fetchImpl: async (url, options) => {
+            assert.equal(url, 'https://trusted.example/deployment/v1/chat/completions');
+            assert.equal(options.redirect, 'error');
+            assert.deepEqual(JSON.parse(options.body), {
+                model: 'Qwen-Image-2.1', messages: [{ role: 'user', content: 'a cup' }], stream: false, width: 1792, height: 1024,
+            });
+            return new Response(JSON.stringify({ choices: [{ message: { content: [
+                { type: 'text', text: 'upstream-private-description' },
+                { type: 'image_url', image_url: { url: `data:image/png;base64,${imageTestPng}` } },
+            ] } }] }));
+        },
+    });
+    const result = await send('/images/generate', { prompt: ' a cup ', size: '1792x1024' });
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body, { image: imageTestPng, format: 'png', model: 'Qwen-Image-2.1', width: 1, height: 1 });
+    assert.doesNotMatch(result.text, /upstream-private|trusted.example|private-image-test-key/);
+});
+
+test('chat image responses reject remote URLs, text and invalid images without fetching output URLs', async context => {
+    const contents = [
+        [{ type: 'image_url', image_url: { url: 'http://127.0.0.1/private' } }],
+        [{ type: 'text', text: 'No image produced' }],
+        [{ type: 'image_url', image_url: { url: 'data:image/svg+xml;base64,PHN2Zz4=' } }],
+        [{ type: 'image_url', image_url: { url: 'data:image/png;base64,invalid!' } }],
+    ];
+    let calls = 0;
+    const send = await sharedImageFixture(context, {
+        resolveProvider: async () => ({ url: 'https://trusted.example/v1/chat/completions', key: 'private-image-test-key', model: 'Qwen-Image-2.1' }),
+        fetchImpl: async url => {
+            assert.equal(url, 'https://trusted.example/v1/chat/completions');
+            return new Response(JSON.stringify({ choices: [{ message: { content: contents[calls++] } }] }));
+        },
+    });
+    for (let index = 0; index < contents.length; index += 1) {
+        assert.equal((await send('/images/generate', { prompt: 'a cup' })).status, 502);
+    }
+    assert.equal(calls, contents.length);
+});
+
+test('shared image concurrency is bounded per user and globally and slots recover after failures', async context => {
+    let release;
+    let entered;
+    const gate = new Promise(resolve => { release = resolve; });
+    const started = new Promise(resolve => { entered = resolve; });
+    let shouldFail = true;
+    const send = await sharedImageFixture(context, { maxConcurrent: 1, fetchImpl: async () => {
+        entered();
+        await gate;
+        if (shouldFail) throw new Error('secret-url-and-key');
+        return new Response(JSON.stringify({ data: [{ b64_json: imageTestPng }] }));
+    } });
+    const first = send('/images/generate', { prompt: 'a cat' });
+    await started;
+    assert.equal((await send('/images/generate', { prompt: 'a cat' })).status, 429);
+    assert.equal((await send('/images/generate', { prompt: 'a cat' }, 'another-user')).status, 429);
+    release();
+    const failed = await first;
+    assert.equal(failed.status, 502);
+    assert.doesNotMatch(failed.text, /secret-url-and-key/);
+    shouldFail = false;
+    assert.equal((await send('/images/generate', { prompt: 'a cat' })).status, 200);
+});
+
+test('shared image timeout aborts the upstream and failed responses never expose upstream text', async context => {
+    const sendTimeout = await sharedImageFixture(context, { timeoutMs: 20, fetchImpl: async (_url, options) => new Promise((_, reject) => {
+        options.signal.addEventListener('abort', () => reject(Object.assign(new Error('private timeout'), { name: 'AbortError' })), { once: true });
+    }) });
+    assert.equal((await sendTimeout('/images/generate', { prompt: 'a cat' })).status, 504);
+    const sendFailure = await sharedImageFixture(context, { fetchImpl: async () => new Response('secret-upstream-diagnostics', { status: 401 }) });
+    const failed = await sendFailure('/images/generate', { prompt: 'a cat' });
+    assert.equal(failed.status, 502);
+    assert.doesNotMatch(failed.text, /secret-upstream-diagnostics/);
+    const disabled = await sharedImageFixture(context, { resolveProvider: async () => null });
+    assert.equal((await disabled('/images/config')).body.enabled, false);
+    assert.equal((await disabled('/images/generate', { prompt: 'a cat' })).status, 503);
+});
+
+test('silent IP rejection closes malformed, oversized and preflight requests before body parsing', async (context) => {
+    const { default: express } = await import('express');
+    const { default: getWhitelistMiddleware } = await import('../src/middleware/whitelist.js');
+    const app = express();
+    app.use(await getWhitelistMiddleware({ silentDrop: true }));
+    let parsedRequests = 0;
+    app.use((_request, _response, next) => { parsedRequests += 1; next(); });
+    app.use(express.json({ limit: '1kb' }));
+    app.post('/upload', (_request, response) => response.sendStatus(200));
+    const server = http.createServer(app);
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    context.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+    const port = server.address().port;
+    const send = (localAddress, method, headers, body) => new Promise((resolve, reject) => {
+        const request = http.request({ hostname: '127.0.0.1', port, path: '/upload', method, localAddress, headers }, response => {
+            response.resume();
+            resolve(response.statusCode);
+        });
+        request.setTimeout(1500, () => request.destroy(new Error('Rejection waited for the body')));
+        request.on('error', reject);
+        request.end(body);
+    });
+    for (const [method, headers, body] of [
+        ['POST', { 'Content-Type': 'application/json' }, '{'],
+        ['POST', { 'Content-Type': 'application/json', 'Content-Length': String(500 * 1024 * 1024) }, '{'],
+        ['OPTIONS', { Origin: 'https://scanner.invalid' }, ''],
+        ['POST', { 'Content-Type': 'application/json', 'X-Forwarded-For': '127.0.0.1', 'X-Real-IP': '127.0.0.1' }, '{}'],
+    ]) {
+        await assert.rejects(send('127.0.0.2', method, headers, body), { code: 'ECONNRESET' });
+    }
+    assert.equal(parsedRequests, 0);
+    assert.equal(await send('127.0.0.1', 'POST', { 'Content-Type': 'application/json' }, '{}'), 200);
+    assert.equal(parsedRequests, 1);
+});
+
+test('anonymous request bodies are bounded without reducing authenticated card upload limits', async (context) => {
+    const { default: express } = await import('express');
+    const { default: requestBodyMiddleware } = await import('../src/middleware/requestBody.js');
+    const app = express();
+    app.use((request, _response, next) => {
+        if (request.path === '/authenticated') request.user = { profile: { handle: 'test-user' } };
+        next();
+    });
+    app.use(requestBodyMiddleware);
+    app.post('*', (request, response) => response.json({ length: request.body.text.length }));
+    app.use((error, _request, response, _next) => response.sendStatus(error.status || 500));
+    const server = http.createServer(app);
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    context.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    const send = (route, size) => fetch(base + route, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: 'x'.repeat(size) }),
+    });
+    const small = await send('/login', 100);
+    assert.equal(small.status, 200);
+    assert.equal((await small.json()).length, 100);
+    const oversized = await send('/login', 70 * 1024);
+    assert.equal(oversized.status, 413);
+    await oversized.text();
+    const authenticated = await send('/authenticated', 70 * 1024);
+    assert.equal(authenticated.status, 200);
+    assert.equal((await authenticated.json()).length, 70 * 1024);
+});
 
 const settingsPath = path.join(userRoot, 'settings.json');
 const settings = {
@@ -188,6 +401,24 @@ test('strict chat reads distinguish a missing chat from malformed JSONL', () => 
     assert.throws(() => getChatDataStrict(chatPath), SyntaxError);
 });
 
+test('revision-checked chat saves reject stale bot snapshots and preserve a newer web save', async () => {
+    const chatPath = path.join(testRoot, 'revision-chat.jsonl');
+    const backups = path.join(testRoot, 'revision-backups');
+    fs.mkdirSync(backups);
+    const initial = getChatSnapshot(chatPath);
+    assert.deepEqual(initial.chat, []);
+    const first = [{ chat_metadata: { variables: { hp: 10 } } }, { mes: 'TG message', extra: { custom: 1 } }];
+    const revision = await trySaveChat(first, chatPath, true, 'revision-first', 'card', backups, initial.revision);
+    assert.equal(revision, getChatSnapshot(chatPath).revision);
+    const web = [...first, { mes: 'newer web message', extra: { stat_data: { hp: 9 } } }];
+    fs.writeFileSync(chatPath, web.map(item => JSON.stringify(item)).join('\n'));
+    await assert.rejects(trySaveChat([...first, { mes: 'stale reply' }], chatPath, true, 'revision-stale', 'card', backups, revision), ChatRevisionConflictError);
+    assert.deepEqual(getChatSnapshot(chatPath).chat, web);
+    await assert.rejects(trySaveChat([], chatPath, true, 'revision-create', 'card', backups, initial.revision), ChatRevisionConflictError);
+    fs.writeFileSync(chatPath, 'not-json');
+    assert.throws(() => getChatSnapshot(chatPath), SyntaxError);
+});
+
 test('editing a Tavern Card V3 preserves its spec and executable extension payload', () => {
     const original = {
         spec: 'chara_card_v3',
@@ -245,9 +476,11 @@ test('the ST compatibility entry point cache-busts the module graph and bypasses
     const indexHtml = fs.readFileSync(path.resolve('public/index.html'), 'utf8');
     const clientScript = fs.readFileSync(path.resolve('public/script.js'), 'utf8');
 
-    assert.match(indexHtml, /"\/script\.js": "\/script\.js\?v=aibar-compat-3"/);
-    assert.match(indexHtml, /"\/lib\.js": "\/lib\.js\?v=aibar-compat-3"/);
-    assert.match(indexHtml, /src="script\.js\?v=aibar-compat-3"/);
+    const entry = indexHtml.match(/src="(script\.js\?v=aibar-compat-\d+)"/);
+    assert.ok(entry, 'compatibility entry must be versioned');
+    const imports = JSON.parse(indexHtml.match(/<script type="importmap">([\s\S]*?)<\/script>/)[1]).imports;
+    assert.equal(imports['/script.js'], `/${entry[1]}`, 'imports must share the same ST module instance');
+    assert.equal(imports['/lib.js'], `/${entry[1].replace('script.js', 'lib.js')}`);
     assert.match(clientScript, /from '\.\/lib\.js';/);
     assert.match(clientScript, /if \(firstRun && !hasValidAibarCompatibilityApproval\(\)\)/);
     assert.match(clientScript, /getAibarCompatibilityApproval\(\{ consume: true \}\)/);
@@ -323,11 +556,12 @@ async function invokeRoute(
     handler,
     requestBody,
     profile = { handle: 'admin', name: 'Admin', admin: true },
-    { params = {}, file = undefined, userDirectories = directories } = {},
+    { params = {}, query = {}, file = undefined, userDirectories = directories } = {},
 ) {
     const request = {
         body: requestBody,
         params,
+        query,
         file,
         headers: {},
         socket: { remoteAddress: '127.0.0.1' },
@@ -1002,6 +1236,29 @@ test('registration rate limiting can distinguish clients behind a reverse proxy'
     };
     assert.equal(registrationRateLimitKey(request, false), '127.0.0.1');
     assert.equal(registrationRateLimitKey(request, true), '127.0.0.1 (forwarded: 203.0.113.42)');
+    assert.equal(registrationRateLimitKey({ ...request, socket: { remoteAddress: '192.0.2.10' } }, true), '192.0.2.10', '直连客户端不能伪造代理 IP 绕过限流');
+});
+
+test('closed public registration rejects normal and invite registrations without creating accounts', async () => {
+    const previous = process.env.SILLYTAVERN_AIBAR_REGISTRATIONENABLED;
+    process.env.SILLYTAVERN_AIBAR_REGISTRATIONENABLED = 'false';
+    try {
+        insertInvite('closed-registration-invite', 'CLOSED-REGISTRATION', 2);
+        for (const inviteCode of ['', 'CLOSED-REGISTRATION']) {
+            const result = await invokeRoute(registerUser, {
+                handle: 'closed-registration-user', name: 'Closed Registration', password: 'test-password-123', inviteCode,
+            });
+            assert.equal(result.status, 403);
+            assert.match(result.body.error, /注册已关闭/);
+        }
+        const db = getCommunityDb();
+        assert.equal(db.prepare('SELECT COUNT(*) AS count FROM registration_requests WHERE handle = ?').get('closed-registration-user').count, 0);
+        assert.equal(db.prepare('SELECT use_count FROM invites WHERE id = ?').get('closed-registration-invite').use_count, 0);
+        assert.equal(await storage.getItem('user:closed-registration-user'), undefined);
+    } finally {
+        if (previous === undefined) delete process.env.SILLYTAVERN_AIBAR_REGISTRATIONENABLED;
+        else process.env.SILLYTAVERN_AIBAR_REGISTRATIONENABLED = previous;
+    }
 });
 
 test('registration without an invite creates a pending review request', async () => {
@@ -1504,6 +1761,31 @@ test('manual Discord publication creates one public work and deduplicates by ser
     assert.equal(getCommunityDb().prepare(`
         SELECT COUNT(*) AS count FROM work_versions WHERE work_id = ?
     `).get(firstWorkId).count, 1);
+});
+
+test('simultaneous manual Discord publications create only one public version', async () => {
+    const { read, write } = await import('../src/character-card-parser.js');
+    const original = fs.readFileSync(path.join(directories.characters, characterAvatar));
+    const card = JSON.parse(read(original));
+    card.name = 'Concurrent Discord publication';
+    if (card.data) card.data.name = card.name;
+    const sourceId = 'concurrent-discord.png';
+    fs.writeFileSync(path.join(directories.characters, sourceId), write(original, JSON.stringify(card)));
+    const source = {
+        guildId: DISCORD_TEST_GUILD_ID,
+        channelId: '1478601254312874024',
+        threadId: '1478612237869519401',
+        cardId: '1478612237869519401',
+        sourceUrl: `https://discord.com/channels/${DISCORD_TEST_GUILD_ID}/1478612237869519401`,
+        title: card.name,
+        authorName: 'Test Author',
+        tags: [],
+    };
+    const responses = await Promise.all(Array.from({ length: 3 }, () => invokeRoute(publishDiscordWork, { sourceId, source })));
+    assert.deepEqual(responses.map(response => response.body.status).sort(), ['duplicate', 'duplicate', 'published']);
+    const workIds = new Set(responses.map(response => response.body.work.id));
+    assert.equal(workIds.size, 1);
+    assert.equal(getCommunityDb().prepare('SELECT COUNT(*) AS count FROM work_versions WHERE work_id = ?').get([...workIds][0]).count, 1);
 });
 
 test('story publication rejects missing and invalid MOD snapshots', async () => {
@@ -2028,6 +2310,90 @@ test('the discord batch publish route is admin-gated behind a per-user rate limi
     assert.equal(layer.route.stack[1].handle.name, 'userRateLimit');
 });
 
+test('Discord batches share eight attachment slots through publication and serialize single publishes', async () => {
+    const { createDiscordPublishQueue } = await import('../src/aibar-discord-publish-queue.js');
+    const queue = createDiscordPublishQueue();
+    let releaseFetch;
+    let releasePublish;
+    const fetchGate = new Promise(resolve => { releaseFetch = resolve; });
+    const publishGate = new Promise(resolve => { releasePublish = resolve; });
+    const fetched = [];
+    let retained = 0;
+    let peakRetained = 0;
+    let activePublish = 0;
+    let peakPublish = 0;
+    const deps = {
+        fetchItem: async item => {
+            fetched.push(item);
+            retained += 1;
+            peakRetained = Math.max(peakRetained, retained);
+            await fetchGate;
+            if (item === 2) { retained -= 1; throw new Error('download failure'); }
+            return item;
+        },
+        publishItem: async (item, result) => {
+            activePublish += 1;
+            peakPublish = Math.max(peakPublish, activePublish);
+            await publishGate;
+            activePublish -= 1;
+            retained -= 1;
+            assert.equal(item, result);
+            if (item === 11) throw new Error('publish failure');
+            return { status: 'published', workId: String(item) };
+        },
+    };
+    const first = queue.run(Array.from({ length: 10 }, (_, i) => i), deps);
+    const second = queue.run(Array.from({ length: 10 }, (_, i) => i + 10), deps);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(fetched.length, 8, 'separate HTTP batches must share the download limit');
+    releaseFetch();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(fetched.length, 9, 'only the failed download frees a slot before publication');
+    let singlePublished = false;
+    const single = queue.publish(() => { assert.equal(activePublish, 0); singlePublished = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(singlePublished, false, 'single-item publish waits for the same commit queue');
+    releasePublish();
+    const batches = await Promise.all([first, second]);
+    await single;
+    const results = batches.flat();
+    assert.equal(results.length, 20);
+    assert.equal(peakRetained, 8);
+    assert.equal(peakPublish, 1);
+    assert.equal(retained, 0);
+    assert.equal(singlePublished, true);
+    for (let index = 0; index < results.length; index += 1) {
+        assert.equal(results[index].status, [2, 11].includes(index) ? 'failed' : 'published');
+        if (![2, 11].includes(index)) assert.equal(results[index].workId, String(index));
+    }
+});
+
+test('Discord queue overload fails only the excess item and the queue remains usable', async () => {
+    const { createDiscordPublishQueue } = await import('../src/aibar-discord-publish-queue.js');
+    const queue = createDiscordPublishQueue({ fetchConcurrency: 1, maxPending: 1 });
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const deps = { fetchItem: async item => { await gate; return item; }, publishItem: async () => ({ status: 'published' }) };
+    const running = queue.run([1, 2, 3], deps);
+    release();
+    const results = await running;
+    assert.deepEqual(results.map(result => result.status), ['published', 'published', 'failed']);
+    assert.equal(results[2].error.status, 503);
+    assert.equal((await queue.run([4], deps))[0].status, 'published');
+});
+
+test('invalid Discord concurrency settings cannot leave items unprocessed', async () => {
+    const { createDiscordPublishQueue, normalizeDiscordFetchConcurrency } = await import('../src/aibar-discord-publish-queue.js');
+    assert.equal(normalizeDiscordFetchConcurrency(1), 1);
+    assert.equal(normalizeDiscordFetchConcurrency('16'), 16);
+    for (const fetchConcurrency of [0, -1, NaN, Infinity, 1.5, 17, 'invalid']) {
+        const queue = createDiscordPublishQueue({ fetchConcurrency });
+        const results = await queue.run([1, 2], { fetchItem: async item => item, publishItem: async item => ({ status: 'published', item }) });
+        assert.deepEqual(results.map(result => result.item), [1, 2]);
+        assert.equal(normalizeDiscordFetchConcurrency(fetchConcurrency), 8);
+    }
+});
+
 test('work tags aggregate published latest-version tags for the filter chips', async () => {
     const worksTags = getRouteHandler(communityRouter, '/works/tags');
     const all = await invokeRoute(worksTags, {});
@@ -2534,4 +2900,258 @@ test('a fresh community database lands on user_version 4 and replays from 0 with
     } finally {
         db.close();
     }
+});
+
+test('Discord attachment fetching supports proxy-aware Node response streams and validates redirects', async () => {
+    const url = 'https://cdn.discordapp.com/attachments/1380075940285124724/1509963665225285652/card.png';
+    const redirectBody = Readable.from(['redirect']);
+    const cardBody = Readable.from([Buffer.from('test'), Buffer.from('-card')]);
+    const responses = [
+        { status: 302, headers: new Headers({ location: url }), body: redirectBody },
+        { status: 200, ok: true, headers: new Headers({ 'content-type': 'image/png' }), body: cardBody },
+    ];
+    const fetched = await fetchDiscordAttachment(url, async () => responses.shift());
+    assert.equal(fetched.buffer.toString(), 'test-card');
+    assert.equal(fetched.contentType, 'image/png');
+    assert.equal(redirectBody.destroyed, true);
+    assert.equal(cardBody.destroyed, true);
+
+    const externalBody = Readable.from(['redirect']);
+    let requests = 0;
+    await assert.rejects(fetchDiscordAttachment(url, async () => {
+        requests += 1;
+        return { status: 302, headers: new Headers({ location: 'http://127.0.0.1/private' }), body: externalBody };
+    }), /Only supported Discord/);
+    assert.equal(requests, 1);
+    assert.equal(externalBody.destroyed, true);
+});
+
+test('oversized or failed Discord downloads close Node streams', async () => {
+    const url = 'https://cdn.discordapp.com/attachments/1380075940285124724/1509963665225285652/card.png';
+    const oversized = Readable.from(['unused']);
+    await assert.rejects(fetchDiscordAttachment(url, async () => ({
+        status: 200, ok: true, headers: new Headers({ 'content-length': String(64 * 1024 * 1024 + 1) }), body: oversized,
+    })), /64 MB limit/);
+    assert.equal(oversized.destroyed, true);
+    const failed = Readable.from(['error']);
+    await assert.rejects(fetchDiscordAttachment(url, async () => ({
+        status: 403, ok: false, headers: new Headers(), body: failed,
+    })), /HTTP 403/);
+    assert.equal(failed.destroyed, true);
+});
+
+test('AIBAR character summaries stay small, preserve full runtime reads and invalidate cached edits', async () => {
+    const { write } = await import('../src/character-card-parser.js');
+    const root = fs.mkdtempSync(path.join(testRoot, 'summaries-'));
+    const userDirectories = { ...directories, characters: path.join(root, 'characters'), chats: path.join(root, 'chats') };
+    fs.mkdirSync(userDirectories.characters);
+    fs.mkdirSync(userDirectories.chats);
+    const png = fs.readFileSync(path.resolve('default/content/default_Seraphina.png'));
+    const card = {
+        spec: 'chara_card_v2', spec_version: '2.0',
+        data: {
+            name: 'Summary fixture', description: '简介'.repeat(10000), personality: '', scenario: '',
+            first_mes: '完整开场白', mes_example: '', tags: ['冒险'],
+            extensions: { fav: false, tavern_helper: { scripts: ['<script>fixture</script>'.repeat(10000)] } },
+        },
+    };
+    const filename = path.join(userDirectories.characters, 'summary.png');
+    fs.writeFileSync(filename, write(png, JSON.stringify(card)));
+    const list = () => invokeRoute(getRouteHandler(charactersRouter, '/all'), { format: 'aibar-summary' }, undefined, { userDirectories });
+    const first = await list();
+    assert.equal(first.status, 200);
+    assert.equal(first.body.length, 1);
+    assert.ok(JSON.stringify(first.body).length < 2000);
+    assert.equal(first.body[0].description.length, 600);
+    assert.equal(first.body[0].shallow, true);
+    assert.equal(first.body[0].json_data, undefined);
+    assert.equal(first.body[0].data, undefined);
+    assert.deepEqual(first.body[0].tags, ['冒险']);
+
+    const full = await invokeRoute(getRouteHandler(charactersRouter, '/get'), { avatar_url: 'summary.png', format: 'aibar' }, undefined, { userDirectories });
+    assert.equal(full.body.data.first_mes, card.data.first_mes);
+    assert.deepEqual(full.body.data.extensions.tavern_helper, card.data.extensions.tavern_helper);
+    assert.equal(full.body.content_hash, first.body[0].content_hash);
+    assert.equal(first.body[0].browse_summary, '');
+    assert.equal(full.body.browse_summary, '');
+    // A completed introduction must appear even on an existing list-cache hit,
+    // and survive the list -> full-card transition without touching runtime data.
+    const introDirectory = path.join(getCommunityRoot(), 'character-intros-v1');
+    fs.mkdirSync(introDirectory, { recursive: true });
+    const introduction = '在雾海港口寻找失踪的船长，与同伴追查古老航线背后的秘密。';
+    fs.writeFileSync(path.join(introDirectory, `${first.body[0].content_hash}.json`), JSON.stringify({ hash: first.body[0].content_hash, summary: introduction }));
+    assert.equal((await list()).body[0].browse_summary, introduction);
+    const withIntro = await invokeRoute(getRouteHandler(charactersRouter, '/get'), { avatar_url: 'summary.png', format: 'aibar' }, undefined, { userDirectories });
+    assert.equal(withIntro.body.browse_summary, introduction);
+    assert.equal(withIntro.body.data.description, card.data.description);
+    const legacy = await invokeRoute(getRouteHandler(charactersRouter, '/all'), {}, undefined, { userDirectories });
+    assert.equal(legacy.body[0].data.description, card.data.description);
+
+    // Chat activity must remain fresh even while the card summary is cached.
+    fs.mkdirSync(path.join(userDirectories.chats, 'summary'));
+    fs.writeFileSync(path.join(userDirectories.chats, 'summary', 'chat.jsonl'), '{}\n');
+    const cached = await list();
+    assert.equal(cached.body[0].chat_size, 3);
+    assert.ok(cached.body[0].date_last_chat > 0);
+    assert.equal(cached.body[0].content_hash, first.body[0].content_hash);
+
+    card.data.description = '更新后的简介';
+    fs.writeFileSync(filename, write(png, JSON.stringify(card)));
+    const edited = await list();
+    assert.equal(edited.body[0].description, '更新后的简介');
+    assert.notEqual(edited.body[0].content_hash, first.body[0].content_hash);
+    assert.equal(edited.body[0].browse_summary, '');
+
+    // Same filenames in a different account cannot share cached data.
+    const other = { ...userDirectories, characters: path.join(root, 'other') };
+    fs.mkdirSync(other.characters);
+    card.data.description = '另一个账号';
+    fs.writeFileSync(path.join(other.characters, 'summary.png'), write(png, JSON.stringify(card)));
+    const isolated = await invokeRoute(getRouteHandler(charactersRouter, '/all'), { format: 'aibar-summary' }, undefined, { userDirectories: other });
+    assert.equal(isolated.body[0].description, '另一个账号');
+    assert.equal(isolated.body[0].browse_summary, '');
+});
+
+test('character introductions use bounded story material and require verifiable evidence', async () => {
+    const { characterIntroMaterial, validateCharacterIntro } = await import('../src/aibar-character-intros.js');
+    const background = '雾海港口的船长突然失踪，年轻的领航员决定追查古老航线。';
+    const card = { data: {
+        name: '雾海', first_mes: '<style>secret-style</style><script>secret-script</script><p>欢迎来到雾海港口</p>',
+        extensions: { secretScript: 'must-not-send' },
+        character_book: { entries: [
+            ...Array.from({ length: 20 }, () => ({ comment: '变量', content: '模型规则'.repeat(10000) })),
+            { comment: '世界背景', content: background },
+            { comment: '废弃背景', content: 'disabled-secret', enabled: false },
+        ] },
+    } };
+    const material = characterIntroMaterial(card);
+    assert.equal(material.opening, '欢迎来到雾海港口');
+    assert.equal(material.world[0].text, background);
+    const source = JSON.stringify(material);
+    assert.ok(source.length < 27000);
+    for (const forbidden of ['secret-script', 'secret-style', 'must-not-send', 'disabled-secret']) assert.equal(source.includes(forbidden), false);
+    const summary = '雾海港口的船长突然失踪，你将跟随年轻的领航员追查古老航线，寻找事件的真相。';
+    assert.equal(validateCharacterIntro(JSON.stringify({ summary, evidence: [background] }), material).summary, summary);
+    assert.throws(() => validateCharacterIntro(JSON.stringify({ summary, evidence: ['另一张卡片才有的背景故事'] }), material));
+    assert.throws(() => validateCharacterIntro(JSON.stringify({ summary, evidence: [] }), material));
+    assert.throws(() => validateCharacterIntro(JSON.stringify({ summary: '<script>display</script>', evidence: [background] }), material));
+    assert.throws(() => validateCharacterIntro('{}', material));
+    assert.equal(characterIntroMaterial({ data: { first_mes: '<p>故事开场</p><script>truncated-script' } }).opening, '故事开场');
+    assert.equal(validateCharacterIntro('{"summary":"","evidence":[]}', material).summary, '');
+});
+
+test('character introduction queue coalesces copies, bounds concurrency, persists and backs off failures', async () => {
+    const { CharacterIntroCache } = await import('../src/aibar-character-intros.js');
+    const { characterContentHash } = await import('../src/aibar-character-summary.js');
+    const directory = fs.mkdtempSync(path.join(testRoot, 'intro-queue-'));
+    const background = '雾海港口的船长突然失踪，年轻的领航员决定追查古老航线。';
+    const card = { data: { name: '同名故事', scenario: background } };
+    const other = { data: { ...card.data, first_mes: '另一版本的开场' } };
+    const stale = { data: { ...card.data, first_mes: '排队时的旧版本' } };
+    let calls = 0;
+    let active = 0;
+    let maximum = 0;
+    const generate = async () => {
+        calls++;
+        maximum = Math.max(maximum, ++active);
+        await new Promise(resolve => setTimeout(resolve, 10));
+        active--;
+        return JSON.stringify({ summary: background, evidence: [background] });
+    };
+    const cache = new CharacterIntroCache({ directory: () => directory, generate, concurrency: 1 });
+    const hash = characterContentHash(card);
+    assert.equal(cache.get(hash, async () => card), '');
+    cache.get(hash, async () => card);
+    cache.get(characterContentHash(other), async () => other);
+    cache.get(characterContentHash(stale), async () => other);
+    await cache.idle();
+    assert.equal(calls, 2);
+    assert.equal(maximum, 1);
+    assert.equal(cache.get(hash), background);
+    assert.equal(cache.read(characterContentHash(stale)), null);
+    const restarted = new CharacterIntroCache({ directory: () => directory, generate });
+    assert.equal(restarted.get(hash), background);
+    const bad = { data: { name: '失败的故事' } };
+    const failing = new CharacterIntroCache({ directory: () => directory, generate: async () => { calls++; throw new Error('provider unavailable'); } });
+    const failedHash = characterContentHash(bad);
+    failing.get(failedHash, async () => bad);
+    await failing.idle();
+    failing.get(failedHash, async () => bad);
+    await failing.idle();
+    assert.equal(calls, 3);
+    assert.ok(failing.read(failedHash).retryAt > Date.now());
+    assert.equal(failing.get('../invalid', () => bad), '');
+});
+
+test('character identity ignores filename, chat and favorite but preserves different scripts, versions and tags', async () => {
+    const { characterContentHash } = await import('../src/aibar-character-summary.js');
+    const card = { spec: 'chara_card_v2', spec_version: '2.0', avatar: 'a.png', data: { name: '同名角色', tags: ['冒险'], extensions: { fav: false, script: 'v1' } } };
+    const copy = { ...card, avatar: 'b.png', chat: 'new chat', data: { extensions: { script: 'v1', fav: true }, tags: ['冒险'], name: '同名角色' } };
+    assert.equal(characterContentHash(card), characterContentHash(copy));
+    for (const data of [
+        { ...card.data, extensions: { ...card.data.extensions, script: 'v2' } },
+        { ...card.data, character_version: '2' },
+        { ...card.data, tags: ['修改标签'] },
+        { ...card.data, first_mes: '修改开场白' },
+    ]) {
+        assert.notEqual(characterContentHash(card), characterContentHash({ ...card, data }));
+    }
+    assert.equal(characterContentHash({ name: 'Invalid' }), undefined);
+});
+
+test('AIBAR covers are sharp, metadata-free, cached, and isolated per account', async () => {
+    const { ensureCharacterCover } = await import('../src/aibar-character-covers.js');
+    const { publicRouter } = await import('../src/endpoints/thumbnails.js');
+    const { write } = await import('../src/character-card-parser.js');
+    const root = fs.mkdtempSync(path.join(testRoot, 'cover-fixture-'));
+    const userDirectories = { ...directories, characters: path.join(root, 'characters'), thumbnailsAvatar: path.join(root, 'thumbnails') };
+    fs.mkdirSync(userDirectories.characters);
+    const source = path.join(userDirectories.characters, 'cover.png');
+    const png = fs.readFileSync(path.resolve('default/content/default_Seraphina.png'));
+    const card = { spec: 'chara_card_v2', spec_version: '2.0', data: { name: 'Cover fixture', description: 'card-only-data'.repeat(100000) } };
+    fs.writeFileSync(source, write(png, JSON.stringify(card)));
+    const [first, same] = await Promise.all([
+        ensureCharacterCover(userDirectories, 'cover.png'),
+        ensureCharacterCover(userDirectories, 'cover.png'),
+    ]);
+    assert.equal(first, same);
+    const buffer = fs.readFileSync(first);
+    const dimensions = sizeOf(buffer);
+    assert.deepEqual({ width: dimensions.width, height: dimensions.height }, { width: 512, height: 512 });
+    assert.equal(dimensions.type, 'webp');
+    assert.ok(buffer.length < 200000);
+    assert.equal(buffer.includes(Buffer.from('card-only-data')), false);
+    assert.equal(buffer.includes(Buffer.from('chara')), false);
+    assert.deepEqual(fs.readFileSync(source), write(png, JSON.stringify(card)));
+    const cachedTime = fs.statSync(first).mtimeMs;
+    assert.equal(await ensureCharacterCover(userDirectories, 'cover.png'), first);
+    assert.equal(fs.statSync(first).mtimeMs, cachedTime);
+
+    const handler = getGetRouteHandler(publicRouter, '/');
+    const query = { type: 'avatar', file: 'cover.png', size: 'cover' };
+    const served = await invokeRoute(handler, {}, undefined, { userDirectories, query });
+    assert.equal(served.body, first);
+    assert.equal(served.headers['content-type'], 'image/webp');
+    assert.equal(served.headers['cache-control'], 'private, no-cache');
+    assert.equal(served.headers.vary, 'Cookie');
+    const traversal = await invokeRoute(handler, {}, undefined, { userDirectories, query: { ...query, file: '../cover.png' } });
+    assert.equal(traversal.status, 403);
+
+    // A replaced image cannot reuse the old cached pixels.
+    fs.writeFileSync(source, png);
+    const edited = await ensureCharacterCover(userDirectories, 'cover.png');
+    assert.notEqual(edited, first);
+    const other = { ...userDirectories, characters: path.join(root, 'other-characters'), thumbnailsAvatar: path.join(root, 'other-thumbnails') };
+    fs.mkdirSync(other.characters);
+    const absent = await invokeRoute(handler, {}, undefined, { userDirectories: other, query });
+    assert.equal(absent.status, 404);
+    fs.writeFileSync(path.join(other.characters, 'cover.png'), png);
+    assert.notEqual(await ensureCharacterCover(other, 'cover.png'), edited);
+    fs.unlinkSync(source);
+    const deleted = await invokeRoute(handler, {}, undefined, { userDirectories, query });
+    assert.equal(deleted.status, 404);
+    fs.writeFileSync(source, 'invalid image');
+    const corrupt = await invokeRoute(handler, {}, undefined, { userDirectories, query });
+    assert.equal(corrupt.status, 500);
+    assert.equal(corrupt.body, null);
 });

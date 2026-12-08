@@ -4,6 +4,7 @@
 * https://github.com/CncAnon1/TavernAITurbo
 */
 import { Fuse, DOMPurify } from '../lib.js';
+import { aibarSharedModel } from './aibar-shared-model.js';
 
 import {
     abortStatusCheck,
@@ -1696,6 +1697,7 @@ function checkModerationError(data, { quiet = false } = {}) {
  * @returns {string} API model
  */
 export function getChatCompletionModel(settings = null) {
+    if (aibarSharedModel.enabled) return aibarSharedModel.model?.model || '';
     settings = settings ?? oai_settings;
     const source = settings.chat_completion_source;
     switch (source) {
@@ -3048,16 +3050,26 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null } =
     }
 
     const model = getChatCompletionModel(oai_settings);
-    const { generate_data, stream, canMultiSwipe } = await createGenerationParameters(oai_settings, model, type, messages, { jsonSchema });
+    // ST 已完成世界书、扩展脚本和模板拼装。共享渠道无需浏览器侧凭据或私有渠道探测。
+    const { generate_data, stream, canMultiSwipe } = aibarSharedModel.enabled ? {
+        generate_data: {
+            messages, type, stream: Boolean(oai_settings.stream_openai) && type !== 'quiet',
+            max_tokens: oai_settings.openai_max_tokens, user_name: name1, char_name: name2,
+        },
+        stream: Boolean(oai_settings.stream_openai) && type !== 'quiet',
+        canMultiSwipe: false,
+    } : await createGenerationParameters(oai_settings, model, type, messages, { jsonSchema });
     await eventSource.emit(event_types.CHAT_COMPLETION_SETTINGS_READY, generate_data);
 
     const generate_url = '/api/backends/chat-completions/generate';
-    const response = await fetch(generate_url, {
-        method: 'POST',
-        body: JSON.stringify(generate_data),
-        headers: getRequestHeaders(),
-        signal: signal,
-    });
+    const response = aibarSharedModel.enabled
+        ? await aibarSharedModel.generate(generate_data, getRequestHeaders(), signal)
+        : await fetch(generate_url, {
+            method: 'POST',
+            body: JSON.stringify(generate_data),
+            headers: getRequestHeaders(),
+            signal: signal,
+        });
 
     if (!response.ok) {
         tryParseStreamingError(response, await response.text());
@@ -3126,7 +3138,7 @@ async function sendOpenAIRequest(type, messages, signal, { jsonSchema = null } =
  * @returns {string} The reply extracted from the response data
  */
 export function getStreamingReply(data, state, { chatCompletionSource = null, overrideShowThoughts = null } = {}) {
-    const chat_completion_source = chatCompletionSource ?? oai_settings.chat_completion_source;
+    const chat_completion_source = chatCompletionSource ?? aibarSharedModel.model?.source ?? oai_settings.chat_completion_source;
     const show_thoughts = overrideShowThoughts ?? oai_settings.show_thoughts;
 
     if (chat_completion_source === chat_completion_sources.CLAUDE) {
@@ -4356,6 +4368,11 @@ function setToolReasoningControls() {
 }
 
 async function getStatusOpen() {
+    if (aibarSharedModel.enabled) {
+        setOnlineStatus(aibarSharedModel.model ? `AIBAR · ${aibarSharedModel.model.name}` : 'no_connection');
+        updateFeatureSupportFlags();
+        return resultCheckStatus();
+    }
     const noValidateSources = [
         chat_completion_sources.CLAUDE,
         chat_completion_sources.AI21,

@@ -7,6 +7,8 @@ import sanitize from 'sanitize-filename';
 import { sync as writeFileSyncAtomic } from 'write-file-atomic';
 
 import { publicError, publicErrorStatus } from '../aibar-errors.js';
+import { createDiscordPublishQueue, normalizeDiscordFetchConcurrency } from '../aibar-discord-publish-queue.js';
+import { getConfigValue } from '../util.js';
 import { createUserRateLimiter } from '../aibar-rate-limit.js';
 import { getCommunityDb, getCommunityRoot } from '../aibar-community-db.js';
 import {
@@ -44,6 +46,9 @@ const DISCORD_IMPORT_MAX_CARDS = 200;
 const DISCORD_IMPORT_MAX_FILE_BYTES = 64 * 1024 * 1024;
 const DISCORD_SNOWFLAKE_PATTERN = /^[1-9]\d{16,19}$/;
 const DISCORD_IMPORTABLE_EXTENSIONS = new Set(['.png', '.json', '.yaml', '.yml', '.charx', '.byaf']);
+
+export const DISCORD_BATCH_FETCH_CONCURRENCY = normalizeDiscordFetchConcurrency(getConfigValue('aibar.discordImport.fetchConcurrency', 8));
+const discordPublishQueue = createDiscordPublishQueue({ fetchConcurrency: DISCORD_BATCH_FETCH_CONCURRENCY });
 
 function discordImportText(value, label, maxLength, { allowEmpty = false } = {}) {
     if (typeof value !== 'string') throw new Error(`${label} 必须是字符串`);
@@ -639,7 +644,7 @@ router.post('/works/publish-discord', requireAdminMiddleware, async (request, re
     try {
         const sourceId = String(request.body?.sourceId || '');
         const discordSource = normalizeDiscordPublicSource(request.body?.source);
-        const result = await publishDiscordCharacter(request, sourceId, discordSource);
+        const result = await discordPublishQueue.publish(() => publishDiscordCharacter(request, sourceId, discordSource));
         return response.status(result.status === 'published' && result.created ? 201 : 200).json({
             status: result.status,
             versionId: result.versionId,
@@ -652,48 +657,21 @@ router.post('/works/publish-discord', requireAdminMiddleware, async (request, re
     }
 });
 
-export const DISCORD_BATCH_FETCH_CONCURRENCY = 3;
 const DISCORD_BATCH_MAX_ITEMS = 10;
 const DISCORD_CARD_URL_EXTENSIONS = new Set(['png', 'json', 'yaml', 'yml', 'charx', 'byaf']);
-const discordBatchRateLimiter = createUserRateLimiter({ points: 6, duration: 60, message: '批量发布过于频繁，请稍后再试' });
+const discordBatchRateLimiter = createUserRateLimiter({ points: 30, duration: 60, message: '批量发布过于频繁，请稍后再试' });
 
 /**
- * 批量发布编排：附件抓取按 fetchConcurrency 并行（网络是耗时主体），
- * 导入与发布串行化（同一用户目录与数据库，避免命名/事务竞态），单项失败互不影响。
- * fetchItem/publishItem 以依赖注入方式传入，便于单测。
+ * 批量发布编排：默认使用进程共享的下载槽位与发布队列，单项失败互不影响。
+ * 测试可显式传入 fetchConcurrency 创建独立队列；生产入口不能由客户端调整并发数。
  * @param {Array<object>} items 已校验的批量项
  * @param {{ fetchItem: Function, publishItem: Function, fetchConcurrency?: number }} deps
  * @returns {Promise<Array<object>>} 与 items 同序的逐项结果
  */
-export async function runDiscordPublishBatch(items, { fetchItem, publishItem, fetchConcurrency = DISCORD_BATCH_FETCH_CONCURRENCY }) {
-    const results = new Array(items.length);
-    let nextIndex = 0;
-    let importChain = Promise.resolve();
-    async function workerLoop() {
-        for (;;) {
-            const index = nextIndex;
-            nextIndex += 1;
-            if (index >= items.length) return;
-            const item = items[index];
-            try {
-                const fetched = await fetchItem(item, index);
-                // 每个 worker 等待自己的导入完成再抓下一项：内存中最多同时存在 fetchConcurrency 份附件
-                importChain = importChain
-                    .then(async () => {
-                        results[index] = await publishItem(item, fetched, index);
-                    })
-                    .catch((error) => {
-                        results[index] = { status: 'failed', error };
-                    });
-                await importChain;
-            } catch (error) {
-                results[index] = { status: 'failed', error };
-            }
-        }
-    }
-    const workerCount = Math.max(1, Math.min(fetchConcurrency, items.length));
-    await Promise.all(Array.from({ length: workerCount }, workerLoop));
-    return results;
+export async function runDiscordPublishBatch(items, { fetchItem, publishItem, fetchConcurrency }) {
+    const queue = fetchConcurrency === undefined
+        ? discordPublishQueue : createDiscordPublishQueue({ fetchConcurrency });
+    return queue.run(items, { fetchItem, publishItem });
 }
 
 router.post('/works/publish-discord-batch', requireAdminMiddleware, discordBatchRateLimiter, async (request, response) => {
