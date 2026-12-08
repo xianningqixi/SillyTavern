@@ -3299,3 +3299,121 @@ test('summarizeCapture accounts for reasoning text, Claude cache tokens, and Gem
     assert.equal(geminiThoughts.inputTokens, 12);
     assert.equal(geminiThoughts.outputTokens, 33);
 });
+
+test('characterContentHash ignores AIBAR import provenance timestamps while keeping card content strict', async () => {
+    const { characterContentHash } = await import('../src/aibar-character-summary.js');
+    const first = {
+        spec: 'chara_card_v3',
+        spec_version: '3.0',
+        data: {
+            name: '导入角色',
+            first_mes: '你好',
+            extensions: {
+                fav: false,
+                aibar: { discord: { cardId: '1', importedAt: '2026-08-01T00:00:00.000Z' } },
+                tavern_helper: { scripts: [{ name: 's1' }] },
+            },
+        },
+    };
+    const second = {
+        ...first,
+        data: {
+            ...first.data,
+            extensions: {
+                fav: true,
+                aibar: { discord: { cardId: '1', importedAt: '2026-12-08T08:00:00.000Z' } },
+                tavern_helper: { scripts: [{ name: 's1' }] },
+            },
+        },
+    };
+    assert.equal(characterContentHash(first), characterContentHash(second));
+});
+
+test('community launches reuse an existing private copy for the same work version and recopy when deleted or upgraded', async () => {
+    const profile = { handle: 'reuse-tester', name: 'Reuse Tester', admin: false };
+    const testerRoot = path.join(testRoot, 'reuse-tester');
+    const testerDirs = {
+        root: testerRoot,
+        characters: path.join(testerRoot, 'characters'),
+        chats: path.join(testerRoot, 'chats'),
+        thumbnailsAvatar: path.join(testerRoot, 'thumbnails', 'avatar'),
+        worlds: path.join(testerRoot, 'worlds'),
+    };
+    for (const dir of [
+        testerDirs.root,
+        testerDirs.characters,
+        testerDirs.chats,
+        testerDirs.thumbnailsAvatar,
+        testerDirs.worlds,
+        path.join(testerRoot, 'aibar', 'stories'),
+    ]) {
+        fs.mkdirSync(dir, { recursive: true });
+    }
+
+    // 1. Character work reuse + deletion recovery + new version copy
+    const publishedChar = await invokeRoute(publishWork, {
+        sourceType: 'character',
+        sourceId: characterAvatar,
+        title: 'Reusable Community Character',
+    });
+    assert.equal(publishedChar.status, 201);
+
+    const firstChar = await invokeRoute(launchWork, { id: publishedChar.body.id }, profile, { userDirectories: testerDirs });
+    assert.equal(firstChar.status, 201);
+    assert.equal(firstChar.body.reused, false);
+    const pngsAfterFirst = fs.readdirSync(testerDirs.characters).filter(name => name.endsWith('.png'));
+
+    const secondChar = await invokeRoute(launchWork, { id: publishedChar.body.id }, profile, { userDirectories: testerDirs });
+    assert.equal(secondChar.status, 201);
+    assert.equal(secondChar.body.reused, true);
+    assert.equal(secondChar.body.avatar, firstChar.body.avatar);
+    assert.notEqual(secondChar.body.launchId, firstChar.body.launchId);
+    assert.deepEqual(
+        fs.readdirSync(testerDirs.characters).filter(name => name.endsWith('.png')),
+        pngsAfterFirst,
+    );
+
+    // Deleting the private copy triggers a clean fresh copy on the next launch.
+    fs.unlinkSync(path.join(testerDirs.characters, firstChar.body.avatar));
+    const recoveredChar = await invokeRoute(launchWork, { id: publishedChar.body.id }, profile, { userDirectories: testerDirs });
+    assert.equal(recoveredChar.status, 201);
+    assert.equal(recoveredChar.body.reused, false);
+    assert.equal(fs.existsSync(path.join(testerDirs.characters, recoveredChar.body.avatar)), true);
+
+    // Publishing v2 produces a new private copy instead of reusing v1.
+    const publishedCharV2 = await invokeRoute(publishWork, {
+        sourceType: 'character',
+        sourceId: characterAvatar,
+        workId: publishedChar.body.id,
+        title: 'Reusable Community Character',
+        versionNote: 'v2 update',
+    });
+    assert.equal(publishedCharV2.status, 200);
+    const v2Char = await invokeRoute(launchWork, { id: publishedChar.body.id }, profile, { userDirectories: testerDirs });
+    assert.equal(v2Char.status, 201);
+    assert.equal(v2Char.body.reused, false);
+    assert.notEqual(v2Char.body.avatar, recoveredChar.body.avatar);
+
+    // 2. Story work reuse avoids duplicating both the story JSON and its bound character PNG.
+    const publishedStory = await invokeRoute(publishWork, {
+        sourceType: 'story',
+        sourceId: 'valid-mod-story',
+        title: 'Reusable Community Story',
+    });
+    assert.equal(publishedStory.status, 201);
+
+    const firstStory = await invokeRoute(launchWork, { id: publishedStory.body.id }, profile, { userDirectories: testerDirs });
+    assert.equal(firstStory.status, 201);
+    assert.equal(firstStory.body.reused, false);
+    const storiesDir = path.join(testerRoot, 'aibar', 'stories');
+    const storyFilesAfterFirst = fs.readdirSync(storiesDir).sort();
+    const charFilesAfterFirst = fs.readdirSync(testerDirs.characters).sort();
+
+    const secondStory = await invokeRoute(launchWork, { id: publishedStory.body.id }, profile, { userDirectories: testerDirs });
+    assert.equal(secondStory.status, 201);
+    assert.equal(secondStory.body.reused, true);
+    assert.equal(secondStory.body.avatar, firstStory.body.avatar);
+    assert.equal(secondStory.body.story.id, firstStory.body.story.id);
+    assert.deepEqual(fs.readdirSync(storiesDir).sort(), storyFilesAfterFirst);
+    assert.deepEqual(fs.readdirSync(testerDirs.characters).sort(), charFilesAfterFirst);
+});

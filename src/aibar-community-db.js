@@ -239,6 +239,7 @@ CREATE INDEX IF NOT EXISTS idx_discord_items_hash ON discord_import_items(file_s
 CREATE INDEX IF NOT EXISTS idx_discord_items_status ON discord_import_items(status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_comments_work ON comments(work_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_launches_work ON launch_events(work_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_launches_user_version ON launch_events(user_handle, work_id, version_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_registrations_status ON registration_requests(status, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_shared_models_enabled ON shared_models(enabled, sort_order, created_at);
 CREATE INDEX IF NOT EXISTS idx_credit_codes_created ON credit_codes(created_at DESC);

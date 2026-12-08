@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 
 /**
- * Hash the card content, excluding only the account's favorite flag.
+ * Hash the card content, excluding account-local favorite and AIBAR import
+ * provenance metadata so identical copies remain deduplicated in browse views.
  * @param {object} character Character card
  * @returns {string|undefined} Content identity for valid card data
  */
@@ -10,6 +11,7 @@ export function characterContentHash(character) {
     if (!data || typeof data !== 'object' || !data.name) return undefined;
     const extensions = { ...data.extensions };
     delete extensions.fav;
+    delete extensions.aibar;
     const content = { spec: character.spec, spec_version: character.spec_version, data: { ...data, extensions } };
     const canonical = JSON.stringify(content, (_key, value) => {
         if (value && typeof value === 'object' && !Array.isArray(value)) {

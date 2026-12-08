@@ -615,6 +615,85 @@ router.post('/works/comments/delete', (request, response) => {
     }
 });
 
+function isSafePrivateFileName(name, requiredSuffix = '') {
+    if (typeof name !== 'string' || !name || name.length > 240) return false;
+    if (name.includes('/') || name.includes('\\') || name.includes('..') || /[\u0000-\u001f\u007f]/.test(name)) {
+        return false;
+    }
+    if (path.basename(name) !== name) return false;
+    if (requiredSuffix && !name.toLowerCase().endsWith(requiredSuffix)) return false;
+    return true;
+}
+
+/**
+ * 复用当前账号已经从同一社区作品版本复制过的私人角色卡/故事卡副本，
+ * 避免每次在社区点击“开始聊天”都重复生成 -2.png、-3.png 或重复故事 JSON。
+ * 若用户主动删除了私人副本或作者发布了新版本，则返回 null 以重新复制。
+ * @param {import('better-sqlite3').Database} db Community database
+ * @param {import('express').Request} request Express request
+ * @param {object} work Community work row
+ * @param {object} version Community version row
+ * @returns {{ avatar: string, story: object|null, privateSourceId: string }|null} Reusable private copy
+ */
+function findReusableLaunchCopy(db, request, work, version) {
+    const rows = db.prepare(`
+        SELECT private_source_id
+        FROM launch_events
+        WHERE user_handle = ? AND work_id = ? AND version_id = ?
+        ORDER BY created_at DESC
+        LIMIT 8
+    `).all(request.user.profile.handle, work.id, version.id);
+
+    if (!rows.length) return null;
+
+    const charactersDir = path.resolve(request.user.directories.characters);
+    const storiesDir = path.resolve(request.user.directories.root, 'aibar', 'stories');
+    const seen = new Set();
+
+    for (const row of rows) {
+        const sourceId = String(row.private_source_id || '');
+        if (!sourceId || seen.has(sourceId)) continue;
+        seen.add(sourceId);
+
+        if (work.type === 'character') {
+            if (!isSafePrivateFileName(sourceId, '.png')) continue;
+            const characterPath = path.resolve(charactersDir, sourceId);
+            if (!characterPath.startsWith(`${charactersDir}${path.sep}`)) continue;
+            try {
+                if (fs.statSync(characterPath).isFile()) {
+                    return { avatar: sourceId, story: null, privateSourceId: sourceId };
+                }
+            } catch {
+                // 副本已被用户删除，继续检查更早记录或回落到重新复制。
+            }
+            continue;
+        }
+
+        if (work.type === 'story') {
+            if (!isSafePrivateFileName(sourceId)) continue;
+            const storyPath = path.resolve(storiesDir, `${sourceId}.json`);
+            if (!storyPath.startsWith(`${storiesDir}${path.sep}`)) continue;
+            try {
+                if (!fs.statSync(storyPath).isFile()) continue;
+                const existingStory = safeJson(fs.readFileSync(storyPath, 'utf8'), null);
+                if (!existingStory || existingStory.id !== sourceId) continue;
+                if (existingStory.sourceCommunityWorkId !== work.id || existingStory.sourceCommunityVersionId !== version.id) continue;
+                const avatar = String(existingStory.characterAvatar || '');
+                if (!isSafePrivateFileName(avatar, '.png')) continue;
+                const characterPath = path.resolve(charactersDir, avatar);
+                if (!characterPath.startsWith(`${charactersDir}${path.sep}`)) continue;
+                if (fs.statSync(characterPath).isFile()) {
+                    return { avatar, story: existingStory, privateSourceId: sourceId };
+                }
+            } catch {
+                // 故事或绑定角色文件已缺失/损坏，继续检查更早记录或回落到重新复制。
+            }
+        }
+    }
+
+    return null;
+}
+
 router.post('/works/launch', launchRateLimiter, async (request, response) => {
     const journal = createRollbackJournal();
     try {
@@ -646,6 +725,38 @@ router.post('/works/launch', launchRateLimiter, async (request, response) => {
         if (work.type === 'story') {
             resolveStoryModDependencies(snapshot.story, snapshot.dependencies?.mods);
             resolveStoryWorldDependency(snapshot.story, snapshot.dependencies);
+        }
+
+        const reusable = findReusableLaunchCopy(db, request, work, version);
+        if (reusable) {
+            const avatar = reusable.avatar;
+            const characterBase = avatar.replace(/\.png$/i, '');
+            if (request.user.directories.thumbnailsAvatar) {
+                const thumbnailPath = path.join(request.user.directories.thumbnailsAvatar, avatar);
+                if (!fs.existsSync(thumbnailPath)) {
+                    journal.captureFile(thumbnailPath);
+                    const thumbnail = await generateThumbnail(request.user.directories, 'avatar', avatar);
+                    if (!thumbnail.path) console.warn(`AIBAR failed to pre-generate private avatar thumbnail for ${avatar}`);
+                }
+            }
+            const chatDirectory = path.join(request.user.directories.chats, characterBase);
+            journal.captureDirectory(chatDirectory);
+            fs.mkdirSync(chatDirectory, { recursive: true });
+
+            const launchId = crypto.randomUUID();
+            db.prepare(`
+                INSERT INTO launch_events (id, work_id, version_id, user_handle, private_source_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+            `).run(launchId, work.id, version.id, request.user.profile.handle, reusable.privateSourceId, nowIso());
+            journal.commit();
+            return response.status(201).json({
+                launchId,
+                type: work.type,
+                avatar,
+                story: reusable.story,
+                installedMods: [],
+                reused: true,
+            });
         }
 
         journal.captureDirectory(request.user.directories.characters);
@@ -706,7 +817,7 @@ router.post('/works/launch', launchRateLimiter, async (request, response) => {
             VALUES (?, ?, ?, ?, ?, ?)
         `).run(launchId, work.id, version.id, request.user.profile.handle, privateSourceId, nowIso());
         journal.commit();
-        return response.status(201).json({ launchId, type: work.type, avatar, story, installedMods });
+        return response.status(201).json({ launchId, type: work.type, avatar, story, installedMods, reused: false });
     } catch (error) {
         try {
             journal.rollback();
