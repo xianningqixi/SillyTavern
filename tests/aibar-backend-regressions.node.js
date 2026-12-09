@@ -3700,7 +3700,7 @@ test('worker_threads cover pool cancels disconnected HTTP waiters without poison
     assert.equal(hit.name, 'Instant V2 Compat Hero');
 });
 
-test('script-bundles/install atomically installs 4-in-1 interactive script bundle, enforces admin gate, deduplicates/versions fengyue works, and isolates batch errors', async () => {
+test('script-bundles/install atomically installs 4-in-1 interactive script bundle for regular users, deduplicates/versions fengyue works while preserving playable private copies, and isolates batch errors', async () => {
     const installBundle = getRouteHandler(communityRouter, '/script-bundles/install');
     const installBatch = getRouteHandler(communityRouter, '/script-bundles/install-batch');
     const launchWork = getRouteHandler(communityRouter, '/works/launch');
@@ -3717,7 +3717,7 @@ test('script-bundles/install atomically installs 4-in-1 interactive script bundl
     fs.writeFileSync(path.join(authorRoot, 'settings.json'), JSON.stringify({ aibar: { simple_ui_mods: [] } }), 'utf8');
 
     const normalUser = { handle: 'bundle-member', name: 'Bundle Member', admin: false };
-    const adminUser = { handle: 'bundle-admin', name: 'Bundle Admin', admin: true };
+    const secondUser = { handle: 'bundle-member-2', name: 'Bundle Member 2', admin: false };
 
     const sampleBundle = {
         hostCharacter: {
@@ -3770,16 +3770,7 @@ test('script-bundles/install atomically installs 4-in-1 interactive script bundl
         },
     };
 
-    // 1. 普通用户禁止直接打包发公共社区
-    const forbiddenPublic = await invokeRoute(
-        installBundle,
-        { ...sampleBundle, publishToCommunity: true },
-        normalUser,
-        { userDirectories: authorDirs },
-    );
-    assert.equal(forbiddenPublic.status, 403);
-
-    // 2. 普通用户存入私人库：四件套完整落盘，MOD 默认全局关闭 (enabled: false)
+    // 1. 普通用户存入私人库：四件套完整落盘，MOD 默认全局关闭 (enabled: false)
     const privateInstall = await invokeRoute(
         installBundle,
         { ...sampleBundle, publishToCommunity: false },
@@ -3798,7 +3789,7 @@ test('script-bundles/install atomically installs 4-in-1 interactive script bundl
     assert.equal(savedSettings.aibar.simple_ui_mods.length, 2);
     assert.equal(savedSettings.aibar.simple_ui_mods.every(mod => mod.enabled === false), true);
 
-    // 3. 管理员直接打包发布到公共社区：剥离外部 URL 敏感查询参数，重复提交返回 duplicate，更新内容升级为 v2
+    // 2. 普通用户直接打包发布到公共社区：剥离外部 URL 敏感查询参数，另一名普通用户搬运同指纹卡片时既命中公共去重又获得私人可玩副本
     const externalSource = {
         provider: 'fengyue',
         appId: '1ad4e5fd-7d79-4dd4-a3f3-d9581110c81a',
@@ -3809,13 +3800,14 @@ test('script-bundles/install atomically installs 4-in-1 interactive script bundl
     const publicV1 = await invokeRoute(
         installBundle,
         { ...sampleBundle, publishToCommunity: true, externalSource },
-        adminUser,
+        normalUser,
         { userDirectories: authorDirs },
     );
     assert.equal(publicV1.status, 201);
     assert.equal(publicV1.body.status, 'published');
     assert.ok(publicV1.body.workId);
     assert.equal(publicV1.body.work.versionNumber, 1);
+    assert.equal(publicV1.body.work.authorHandle, 'bundle-member');
 
     const v1SnapshotRow = getCommunityDb()
         .prepare('SELECT payload_json FROM work_versions WHERE work_id = ? AND version_number = 1')
@@ -3823,18 +3815,32 @@ test('script-bundles/install atomically installs 4-in-1 interactive script bundl
     const v1Snapshot = JSON.parse(v1SnapshotRow.payload_json);
     assert.equal(v1Snapshot.externalSource.sourceUrl, 'https://aifuck.cc/zh/explore/apps?ranking=daily_rank&display=simple');
 
-    // 相同内容重复提交：命中指纹去重
+    // 第二位普通用户搬运相同内容并勾选自动上架：公共社区命中指纹去重，同时该用户私人库仍生成可试玩的四件套副本
+    const secondRoot = fs.mkdtempSync(path.join(testRoot, 'script-bundle-second-'));
+    const secondDirs = {
+        root: secondRoot,
+        characters: path.join(secondRoot, 'characters'),
+        chats: path.join(secondRoot, 'chats'),
+        thumbnailsAvatar: path.join(secondRoot, 'thumbnails', 'avatar'),
+        worlds: path.join(secondRoot, 'worlds'),
+    };
+    for (const dir of Object.values(secondDirs)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(secondRoot, 'settings.json'), JSON.stringify({ aibar: { simple_ui_mods: [] } }), 'utf8');
+
     const duplicateRes = await invokeRoute(
         installBundle,
         { ...sampleBundle, publishToCommunity: true, externalSource },
-        adminUser,
-        { userDirectories: authorDirs },
+        secondUser,
+        { userDirectories: secondDirs },
     );
     assert.equal(duplicateRes.status, 200);
     assert.equal(duplicateRes.body.status, 'duplicate');
     assert.equal(duplicateRes.body.workId, publicV1.body.workId);
+    assert.ok(duplicateRes.body.storyId);
+    assert.ok(fs.existsSync(path.join(secondRoot, 'aibar', 'stories', `${duplicateRes.body.storyId}.json`)));
+    assert.ok(fs.existsSync(path.join(secondDirs.characters, '亚朵小故事-剧情主持人.png')));
 
-    // 同一 appId 更新开场后再次提交：在原作品上演进为 v2
+    // 同一位普通用户对同一 appId 更新开场后再次提交：在原作品上演进为 v2
     const publicV2 = await invokeRoute(
         installBundle,
         {
@@ -3846,7 +3852,7 @@ test('script-bundles/install atomically installs 4-in-1 interactive script bundl
                 openingAssistantMessage: `${sampleBundle.story.openingAssistantMessage}\n\n<details><summary>新增活动</summary><p>周末读书会</p></details>`,
             },
         },
-        adminUser,
+        normalUser,
         { userDirectories: authorDirs },
     );
     assert.equal(publicV2.status, 201);
@@ -3874,7 +3880,7 @@ test('script-bundles/install atomically installs 4-in-1 interactive script bundl
     assert.ok(launched.body.story.world);
     assert.equal(launched.body.story.modIds.length, 2);
 
-    // 4. 批量安装：单项失败隔离
+    // 4. 普通用户批量安装：单项失败隔离
     const batchRes = await invokeRoute(
         installBatch,
         {
@@ -3888,7 +3894,7 @@ test('script-bundles/install atomically installs 4-in-1 interactive script bundl
                 },
             ],
         },
-        adminUser,
+        normalUser,
         { userDirectories: authorDirs },
     );
     assert.equal(batchRes.status, 200);

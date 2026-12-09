@@ -26,7 +26,6 @@ import {
     workStats,
 } from '../aibar-community-shared.js';
 import { withUserLock } from '../aibar-user-locks.js';
-import { requireAdminMiddleware } from '../users.js';
 import {
     USER_STORY_MAX_COUNT,
     ensureStoriesDirectory,
@@ -442,27 +441,12 @@ function saveSeparateStoryCoverAsset(request, coverParsed, storyId, journal) {
 
 export async function installScriptBundle(request, rawBundle) {
     const normalized = normalizeBundleInput(rawBundle);
-    if (normalized.publishToCommunity && !request.user?.profile?.admin) {
-        throw new ScriptBundleError('只有管理员可以直接将搬运剧本打包发布到公共社区', 403);
-    }
 
+    let duplicateWorkRow = null;
     let existingThreadWorkId = '';
     if (normalized.publishToCommunity && normalized.externalSource) {
         const lookup = findExistingFengyueCommunityWork(request.user.profile.handle, normalized.externalSource);
-        if (lookup.duplicateRow) {
-            const work = workStats(lookup.duplicateRow, request.user.profile.handle, request.user.profile.admin);
-            return {
-                status: 'duplicate',
-                story: null,
-                storyId: '',
-                characterAvatar: '',
-                worldName: '',
-                modIds: [],
-                installedMods: [],
-                workId: work.id,
-                work,
-            };
-        }
+        duplicateWorkRow = lookup.duplicateRow;
         existingThreadWorkId = lookup.existingThreadWorkId;
     }
 
@@ -602,28 +586,39 @@ export async function installScriptBundle(request, rawBundle) {
             writeFileSyncAtomic(storyPath, JSON.stringify(story, null, 4), 'utf8');
             storySummaryCache.delete(storyPath);
 
-            // 5. 可选：直接打包发布到公共社区
+            // 5. 可选：打包发布到公共社区（若公共区已有同指纹作品则直接关联，不重复发帖，同时保留当前用户的私人可玩副本）
             let publishedWork = null;
+            let finalStatus = 'installed';
             if (normalized.publishToCommunity) {
-                const publishResult = await publishCommunitySource(
-                    request,
-                    {
-                        ...(existingThreadWorkId ? { workId: existingThreadWorkId } : {}),
-                        sourceType: 'story',
-                        sourceId: story.id,
-                        title: story.title,
-                        summary: story.summary,
-                        tags: story.tags,
-                        versionNote: normalized.versionNote,
-                    },
-                    normalized.externalSource ? { externalSource: normalized.externalSource } : {},
-                );
-                publishedWork = publishResult.work;
+                const latestDuplicateRow = duplicateWorkRow
+                    || (normalized.externalSource
+                        ? findExistingFengyueCommunityWork(request.user.profile.handle, normalized.externalSource).duplicateRow
+                        : null);
+                if (latestDuplicateRow) {
+                    publishedWork = workStats(latestDuplicateRow, request.user.profile.handle, request.user.profile.admin);
+                    finalStatus = 'duplicate';
+                } else {
+                    const publishResult = await publishCommunitySource(
+                        request,
+                        {
+                            ...(existingThreadWorkId ? { workId: existingThreadWorkId } : {}),
+                            sourceType: 'story',
+                            sourceId: story.id,
+                            title: story.title,
+                            summary: story.summary,
+                            tags: story.tags,
+                            versionNote: normalized.versionNote,
+                        },
+                        normalized.externalSource ? { externalSource: normalized.externalSource } : {},
+                    );
+                    publishedWork = publishResult.work;
+                    finalStatus = 'published';
+                }
             }
 
             journal.commit();
             return {
-                status: publishedWork ? 'published' : 'installed',
+                status: finalStatus,
                 story,
                 storyId: story.id,
                 characterAvatar,
@@ -663,7 +658,7 @@ router.post('/script-bundles/install', scriptBundleInstallLimiter, async (reques
     }
 });
 
-router.post('/script-bundles/install-batch', scriptBundleInstallLimiter, requireAdminMiddleware, async (request, response) => {
+router.post('/script-bundles/install-batch', scriptBundleInstallLimiter, async (request, response) => {
     try {
         const items = request.body?.items;
         if (!Array.isArray(items) || !items.length) {
