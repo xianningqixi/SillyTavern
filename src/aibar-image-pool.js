@@ -60,7 +60,7 @@ function scheduleIdleShutdown(slot) {
 }
 
 function spawnWorkerSlot() {
-    const worker = new Worker(WORKER_URL);
+    const worker = new Worker(WORKER_URL, { execArgv: [] });
     worker.unref();
     const slot = {
         worker,

@@ -59,18 +59,22 @@ function rememberParsedSummary(cacheKey, parsedObj) {
     aibarParsedSummaryCache.set(cacheKey, parsedObj);
 }
 
+function nextRangeBound(prefix) {
+    return prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+}
+
 function deletePersistentSummariesForFile(imgFile) {
-    const prefixCheck = JSON.stringify([imgFile]).slice(0, -1) + ',';
+    const low = JSON.stringify([imgFile]).slice(0, -1) + ',';
+    const high = nextRangeBound(low);
     for (const key of aibarParsedSummaryCache.keys()) {
-        if (key.startsWith(prefixCheck)) {
+        if (key.startsWith(low)) {
             aibarParsedSummaryCache.delete(key);
         }
     }
     try {
-        const prefix = prefixCheck + '%';
         getCommunityDb()
-            .prepare('DELETE FROM character_summary_cache WHERE cache_key LIKE ?')
-            .run(prefix);
+            .prepare('DELETE FROM character_summary_cache WHERE cache_key >= ? AND cache_key < ?')
+            .run(low, high);
     } catch {
         // Best-effort cache cleanup
     }
@@ -80,10 +84,11 @@ function loadPersistentSummariesForDirectory(charactersDir) {
     const map = new Map();
     if (!charactersDir) return map;
     try {
-        const prefix = JSON.stringify([charactersDir + path.sep]).slice(0, -2) + '%';
+        const low = JSON.stringify([charactersDir + path.sep]).slice(0, -2);
+        const high = nextRangeBound(low);
         const rows = getCommunityDb()
-            .prepare('SELECT cache_key, summary_json FROM character_summary_cache WHERE cache_key LIKE ?')
-            .all(prefix);
+            .prepare('SELECT cache_key, summary_json FROM character_summary_cache WHERE cache_key >= ? AND cache_key < ?')
+            .all(low, high);
         for (const row of rows) {
             if (typeof row?.cache_key === 'string' && typeof row?.summary_json === 'string') {
                 map.set(row.cache_key, row.summary_json);
@@ -577,7 +582,9 @@ const processCharacter = async (item, directories, { shallow, summary = false, f
         }
         // Yield before cold PNG/JSON parsing so large batch refreshes never starve the event loop.
         await new Promise(resolve => setImmediate(resolve));
-        const imgData = await readCharacterData(imgFile);
+        const imgData = summary
+            ? await parse(imgFile, 'png')
+            : await readCharacterData(imgFile);
         if (imgData === undefined) throw new Error('Failed to read character file');
 
         let jsonObject = getCharaCardV2(JSON.parse(imgData), directories, false);

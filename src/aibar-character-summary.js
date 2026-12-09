@@ -6,6 +6,81 @@ import { createHash } from 'node:crypto';
  * @param {object} character Character card
  * @returns {string|undefined} Content identity for valid card data
  */
+function writeCanonicalToHasher(hasher) {
+    let chunk = '';
+    const flush = () => {
+        if (chunk) {
+            hasher.update(chunk);
+            chunk = '';
+        }
+    };
+    const append = (str) => {
+        chunk += str;
+        if (chunk.length >= 65536) {
+            hasher.update(chunk);
+            chunk = '';
+        }
+    };
+    const visit = (val) => {
+        if (val === null) {
+            append('null');
+            return;
+        }
+        const t = typeof val;
+        if (t === 'string') {
+            append(JSON.stringify(val));
+            return;
+        }
+        if (t === 'number') {
+            append(Number.isFinite(val) ? String(val) : 'null');
+            return;
+        }
+        if (t === 'boolean') {
+            append(val ? 'true' : 'false');
+            return;
+        }
+        if (t !== 'object') {
+            append('null');
+            return;
+        }
+        if (typeof val.toJSON === 'function') {
+            visit(val.toJSON());
+            return;
+        }
+        if (Array.isArray(val)) {
+            append('[');
+            for (let i = 0; i < val.length; i++) {
+                if (i > 0) append(',');
+                const elem = val[i];
+                const et = typeof elem;
+                if (elem === undefined || et === 'function' || et === 'symbol') {
+                    append('null');
+                } else {
+                    visit(elem);
+                }
+            }
+            append(']');
+            return;
+        }
+        append('{');
+        const keys = Object.keys(val).sort();
+        let wroteAny = false;
+        for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            const prop = val[k];
+            const pt = typeof prop;
+            if (prop === undefined || pt === 'function' || pt === 'symbol') continue;
+            if (wroteAny) append(',');
+            wroteAny = true;
+            append(JSON.stringify(k));
+            append(':');
+            visit(prop);
+        }
+        append('}');
+    };
+    return { visit, flush };
+}
+
 export function characterContentHash(character) {
     const data = character.data;
     if (!data || typeof data !== 'object' || !data.name) return undefined;
@@ -13,13 +88,11 @@ export function characterContentHash(character) {
     delete extensions.fav;
     delete extensions.aibar;
     const content = { spec: character.spec, spec_version: character.spec_version, data: { ...data, extensions } };
-    const canonical = JSON.stringify(content, (_key, value) => {
-        if (value && typeof value === 'object' && !Array.isArray(value)) {
-            return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
-        }
-        return value;
-    });
-    return createHash('sha256').update(canonical).digest('hex');
+    const hasher = createHash('sha256');
+    const writer = writeCanonicalToHasher(hasher);
+    writer.visit(content);
+    writer.flush();
+    return hasher.digest('hex');
 }
 
 /**
