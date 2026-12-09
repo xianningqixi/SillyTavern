@@ -109,6 +109,9 @@ export class CharacterIntroCache {
         if (this.memory.has(memKey)) {
             return this.memory.get(memKey);
         }
+        if (!fs.existsSync(dir)) {
+            return null;
+        }
         try {
             const record = JSON.parse(fs.readFileSync(path.join(dir, `${hash}.json`), 'utf8'));
             const valid = record.hash === hash && typeof record.summary === 'string' ? record : null;

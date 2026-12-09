@@ -2,12 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import imageSize from 'image-size';
-import { sync as writeFileSyncAtomic } from 'write-file-atomic';
-
 import { getCommunityDb, getCommunityRoot } from './aibar-community-db.js';
-import { Jimp } from './jimp.js';
-import { readPixelOnlyPngFromFile } from './aibar-png-chunks.js';
+import { runSharedImageJob } from './aibar-image-pool.js';
 
 const MAX_PREVIEW_DIMENSION = 8192;
 const MAX_PREVIEW_PIXELS = 25_000_000;
@@ -15,15 +11,10 @@ const MAX_PREVIEW_PIXELS = 25_000_000;
 const PREVIEW_WIDTH = 384;
 const PREVIEW_HEIGHT = 512;
 const PREVIEW_QUALITY = 80;
-const PREVIEW_MIME = 'image/webp';
-const MAX_CONCURRENT_GENERATIONS = 4;
 const NEGATIVE_PREVIEW_TTL_MS = 5 * 60 * 1000;
 const NEGATIVE_PREVIEW_MAX = 1024;
 
-const generationJobs = new Map();
 const failedPreviews = new Map();
-const generationQueue = [];
-let activeGenerations = 0;
 
 function cacheKey(value) {
     return crypto.createHash('sha256').update(String(value || '')).digest('hex');
@@ -65,41 +56,7 @@ function hasUsablePreview(previewPath) {
     }
 }
 
-function drainGenerationQueue() {
-    while (activeGenerations < MAX_CONCURRENT_GENERATIONS && generationQueue.length) {
-        const queued = generationQueue.shift();
-        activeGenerations += 1;
-        Promise.resolve()
-            .then(queued.task)
-            .then(queued.resolve, queued.reject)
-            .finally(() => {
-                activeGenerations -= 1;
-                drainGenerationQueue();
-            });
-    }
-}
-
-function scheduleGeneration(task) {
-    return new Promise((resolve, reject) => {
-        generationQueue.push({ task, resolve, reject });
-        drainGenerationQueue();
-    });
-}
-
-async function generatePreview(sourcePath, previewPath) {
-    const raw = await readPixelOnlyPngFromFile(sourcePath);
-    const dims = imageSize(raw);
-    if (!dims?.width || !dims?.height || dims.width > MAX_PREVIEW_DIMENSION || dims.height > MAX_PREVIEW_DIMENSION || (dims.width * dims.height) > MAX_PREVIEW_PIXELS) {
-        throw new Error('Community cover dimensions exceed safe decoding limits');
-    }
-    const image = await Jimp.read(raw);
-    image.cover({ w: PREVIEW_WIDTH, h: PREVIEW_HEIGHT });
-    const buffer = await image.getBuffer(PREVIEW_MIME, { quality: PREVIEW_QUALITY });
-    fs.mkdirSync(path.dirname(previewPath), { recursive: true, mode: 0o750 });
-    writeFileSyncAtomic(previewPath, buffer, { mode: 0o640 });
-}
-
-export async function ensureCommunityCoverPreview({ workId, versionId, coverPath }) {
+export async function ensureCommunityCoverPreview({ workId, versionId, coverPath, signal }) {
     const destination = communityCoverPreviewPath(workId, versionId);
     if (hasUsablePreview(destination)) return { path: destination, created: false };
 
@@ -111,30 +68,38 @@ export async function ensureCommunityCoverPreview({ workId, versionId, coverPath
         failedPreviews.delete(destination);
     }
 
-    const existingJob = generationJobs.get(destination);
-    if (existingJob) return existingJob;
-
-    const job = scheduleGeneration(async () => {
-        if (hasUsablePreview(destination)) return { path: destination, created: false };
-        try {
-            const source = resolveCoverSource(coverPath);
-            await generatePreview(source, destination);
-            failedPreviews.delete(destination);
-            return { path: destination, created: true };
-        } catch (error) {
-            if (failedPreviews.size >= NEGATIVE_PREVIEW_MAX) {
-                const oldest = failedPreviews.keys().next().value;
-                if (oldest) failedPreviews.delete(oldest);
-            }
-            failedPreviews.set(destination, {
-                expiresAt: Date.now() + NEGATIVE_PREVIEW_TTL_MS,
-                message: error instanceof Error ? error.message : 'Community cover decode failed',
-            });
+    try {
+        const source = resolveCoverSource(coverPath);
+        await runSharedImageJob(
+            `community-cover:${destination}`,
+            'cover',
+            {
+                sourcePath: source,
+                destinationPath: destination,
+                width: PREVIEW_WIDTH,
+                height: PREVIEW_HEIGHT,
+                quality: PREVIEW_QUALITY,
+                maxDimension: MAX_PREVIEW_DIMENSION,
+                maxPixels: MAX_PREVIEW_PIXELS,
+            },
+            signal,
+        );
+        failedPreviews.delete(destination);
+        return { path: destination, created: true };
+    } catch (error) {
+        if (error?.name === 'AbortError' || error?.status === 503) {
             throw error;
         }
-    }).finally(() => generationJobs.delete(destination));
-    generationJobs.set(destination, job);
-    return job;
+        if (failedPreviews.size >= NEGATIVE_PREVIEW_MAX) {
+            const oldest = failedPreviews.keys().next().value;
+            if (oldest) failedPreviews.delete(oldest);
+        }
+        failedPreviews.set(destination, {
+            expiresAt: Date.now() + NEGATIVE_PREVIEW_TTL_MS,
+            message: error instanceof Error ? error.message : 'Community cover decode failed',
+        });
+        throw error;
+    }
 }
 
 export function removeCommunityCoverPreviews(workId) {

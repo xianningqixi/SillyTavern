@@ -3642,3 +3642,60 @@ test('community works/get includes character preview fields and myLaunchedCopy t
     assert.ok(afterLaunch.body.myLaunchedCopy);
     assert.equal(afterLaunch.body.myLaunchedCopy.avatar, launched.body.avatar);
 });
+
+test('worker_threads cover pool cancels disconnected HTTP waiters without poisoning negative cache and v2 SQLite summaries serve instantaneously', async () => {
+    const { ensureCharacterCover } = await import('../src/aibar-character-covers.js');
+    const poolRoot = fs.mkdtempSync(path.join(testRoot, 'worker-pool-abort-'));
+    const poolDirs = {
+        root: poolRoot,
+        characters: path.join(poolRoot, 'characters'),
+        chats: path.join(poolRoot, 'chats'),
+        thumbnailsAvatar: path.join(poolRoot, 'thumbnails'),
+    };
+    fs.mkdirSync(poolDirs.characters, { recursive: true });
+    fs.mkdirSync(poolDirs.chats, { recursive: true });
+    const basePng = fs.readFileSync(path.resolve('default/content/default_Seraphina.png'));
+    for (let i = 0; i < 6; i++) {
+        fs.writeFileSync(path.join(poolDirs.characters, `card-${i}.png`), basePng);
+    }
+
+    const abortedController = new AbortController();
+    const jobs = Array.from({ length: 5 }, (_, i) => ensureCharacterCover(poolDirs, `card-${i}.png`));
+    const tailAbortJob = ensureCharacterCover(poolDirs, 'card-5.png', abortedController.signal);
+    abortedController.abort();
+
+    await assert.rejects(tailAbortJob, (err) => err?.name === 'AbortError' && err?.status === 499);
+    const completed = await Promise.all(jobs);
+    for (const coverFile of completed) {
+        assert.ok(fs.existsSync(coverFile));
+        assert.equal(sizeOf(fs.readFileSync(coverFile)).type, 'webp');
+    }
+
+    // Subsequent fresh request for the previously aborted card-5.png must succeed (not poisoned in negative cache).
+    const recovered = await ensureCharacterCover(poolDirs, 'card-5.png');
+    assert.ok(fs.existsSync(recovered));
+    assert.equal(sizeOf(fs.readFileSync(recovered)).type, 'webp');
+
+    // Verify v2 -> v3 instant compatibility fallback in /api/characters/all
+    const allCharacters = getRouteHandler(charactersRouter, '/all');
+    const compatCard = path.join(poolDirs.characters, 'v2-cached.png');
+    fs.writeFileSync(compatCard, basePng);
+    const st = fs.statSync(compatCard);
+    const v2Key = JSON.stringify([compatCard, st.size, st.mtimeMs, st.ctimeMs, 2]);
+    getCommunityDb()
+        .prepare('INSERT OR REPLACE INTO character_summary_cache (cache_key, summary_json, updated_at) VALUES (?, ?, ?)')
+        .run(v2Key, JSON.stringify({
+            shallow: true,
+            content_hash: 'a'.repeat(64),
+            name: 'Instant V2 Compat Hero',
+            avatar: 'v2-cached.png',
+            fav: false,
+            tags: ['fast'],
+        }), Date.now());
+
+    const listRes = await invokeRoute(allCharacters, { format: 'aibar-summary' }, undefined, { userDirectories: poolDirs });
+    assert.equal(listRes.status, 200);
+    const hit = listRes.body.find(item => item.avatar === 'v2-cached.png');
+    assert.ok(hit);
+    assert.equal(hit.name, 'Instant V2 Compat Hero');
+});

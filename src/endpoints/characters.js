@@ -20,10 +20,12 @@ import { TavernCardValidator } from '../validator/TavernCardValidator.js';
 import { parse, read, write } from '../character-card-parser.js';
 import { readWorldInfoFile } from './worldinfo.js';
 import { generateThumbnail, invalidateThumbnail } from './thumbnails.js';
+import { ensureCharacterCover } from '../aibar-character-covers.js';
 import { isAnimatedApng } from './image-metadata.js';
 import { readPixelOnlyPngFromFile } from '../aibar-png-chunks.js';
 import { importRisuSprites } from './sprites.js';
-import { getUserDirectories } from '../users.js';
+import { getAllUserHandles, getUserDirectories } from '../users.js';
+import { EVENT_NAMES, serverEvents } from '../server-events.js';
 import { getChatInfo } from './chats.js';
 import { ByafParser } from '../byaf.js';
 import { CharXParser, persistCharXAssets } from '../charx.js';
@@ -42,19 +44,55 @@ const useShallowCharacters = !!getConfigValue('performance.lazyLoadCharacters', 
 const useDiskCache = !!getConfigValue('performance.useDiskCache', true, 'boolean');
 // Separate small summaries from the much larger PNG/JSON cache. File stats invalidate edits.
 const aibarSummaryCache = new MemoryLimitedMap('16mb');
+const aibarParsedSummaryCache = new Map();
+const AIBAR_PARSED_SUMMARY_MAX = 4096;
 const AIBAR_SUMMARY_CACHE_VERSION = 3;
+const AIBAR_SUMMARY_COMPAT_VERSION = 2;
 const CHARACTER_LIST_CONCURRENCY = 4;
 const inFlightCharacterLists = new Map();
 
+function rememberParsedSummary(cacheKey, parsedObj) {
+    if (aibarParsedSummaryCache.size >= AIBAR_PARSED_SUMMARY_MAX && !aibarParsedSummaryCache.has(cacheKey)) {
+        const oldest = aibarParsedSummaryCache.keys().next().value;
+        if (oldest) aibarParsedSummaryCache.delete(oldest);
+    }
+    aibarParsedSummaryCache.set(cacheKey, parsedObj);
+}
+
 function deletePersistentSummariesForFile(imgFile) {
+    const prefixCheck = JSON.stringify([imgFile]).slice(0, -1) + ',';
+    for (const key of aibarParsedSummaryCache.keys()) {
+        if (key.startsWith(prefixCheck)) {
+            aibarParsedSummaryCache.delete(key);
+        }
+    }
     try {
-        const prefix = JSON.stringify([imgFile]).slice(0, -1) + ',%';
+        const prefix = prefixCheck + '%';
         getCommunityDb()
             .prepare('DELETE FROM character_summary_cache WHERE cache_key LIKE ?')
             .run(prefix);
     } catch {
         // Best-effort cache cleanup
     }
+}
+
+function loadPersistentSummariesForDirectory(charactersDir) {
+    const map = new Map();
+    if (!charactersDir) return map;
+    try {
+        const prefix = JSON.stringify([charactersDir + path.sep]).slice(0, -2) + '%';
+        const rows = getCommunityDb()
+            .prepare('SELECT cache_key, summary_json FROM character_summary_cache WHERE cache_key LIKE ?')
+            .all(prefix);
+        for (const row of rows) {
+            if (typeof row?.cache_key === 'string' && typeof row?.summary_json === 'string') {
+                map.set(row.cache_key, row.summary_json);
+            }
+        }
+    } catch {
+        // Fallback to individual reads or cold parse
+    }
+    return map;
 }
 
 function readPersistentSummary(cacheKey) {
@@ -68,11 +106,17 @@ function readPersistentSummary(cacheKey) {
     }
 }
 
-function writePersistentSummary(cacheKey, serialized) {
+function writePersistentSummariesBatch(entries) {
+    if (!entries.length) return;
     try {
-        getCommunityDb()
-            .prepare('INSERT OR REPLACE INTO character_summary_cache (cache_key, summary_json, updated_at) VALUES (?, ?, ?)')
-            .run(cacheKey, serialized, Date.now());
+        const db = getCommunityDb();
+        const insert = db.prepare('INSERT OR REPLACE INTO character_summary_cache (cache_key, summary_json, updated_at) VALUES (?, ?, ?)');
+        const now = Date.now();
+        db.transaction((items) => {
+            for (const [key, json] of items) {
+                insert.run(key, json, now);
+            }
+        })(entries);
     } catch {
         // Persistence is best-effort; memory cache still serves the warm path.
     }
@@ -312,6 +356,7 @@ async function writeCharacterData(inputFile, data, outputFile, request, crop = u
         const outputImage = write(inputImage, data);
         const outputImagePath = path.join(request.user.directories.characters, `${outputFile}.png`);
 
+        deletePersistentSummariesForFile(outputImagePath);
         writeFileAtomicSync(outputImagePath, outputImage);
         return true;
     } catch (err) {
@@ -415,14 +460,15 @@ const calculateChatSize = (charDir) => {
     }
 
     const cached = chatSizeCache.get(charDir);
-    if (cached && cached.dirMtimeMs === dirStat.mtimeMs) {
-        return { chatSize: cached.chatSize, dateLastChat: cached.dateLastChat };
+    if (cached && cached.empty && cached.dirMtimeMs === dirStat.mtimeMs) {
+        return { chatSize: 0, dateLastChat: 0 };
     }
 
     let chatSize = 0;
     let dateLastChat = 0;
     const chats = fs.readdirSync(charDir);
-    if (Array.isArray(chats) && chats.length) {
+    const isEmpty = !Array.isArray(chats) || chats.length === 0;
+    if (!isEmpty) {
         for (const chat of chats) {
             try {
                 const chatStat = fs.statSync(path.join(charDir, chat));
@@ -434,11 +480,15 @@ const calculateChatSize = (charDir) => {
         }
     }
 
-    if (chatSizeCache.size >= CHAT_SIZE_CACHE_MAX) {
-        const oldestKey = chatSizeCache.keys().next().value;
-        if (oldestKey) chatSizeCache.delete(oldestKey);
+    if (isEmpty) {
+        if (chatSizeCache.size >= CHAT_SIZE_CACHE_MAX) {
+            const oldestKey = chatSizeCache.keys().next().value;
+            if (oldestKey) chatSizeCache.delete(oldestKey);
+        }
+        chatSizeCache.set(charDir, { dirMtimeMs: dirStat.mtimeMs, empty: true });
+    } else {
+        chatSizeCache.delete(charDir);
     }
-    chatSizeCache.set(charDir, { dirMtimeMs: dirStat.mtimeMs, chatSize, dateLastChat });
     return { chatSize, dateLastChat };
 };
 
@@ -490,7 +540,7 @@ const toShallow = (character) => {
  * @param  {boolean} [options.fingerprint] Include the content identity in a full AIBAR card
  * @return {Promise<object>}     A Promise that resolves when the character processing is done.
  */
-const processCharacter = async (item, directories, { shallow, summary = false, fingerprint = false }) => {
+const processCharacter = async (item, directories, { shallow, summary = false, fingerprint = false, persistentMap = null, pendingWrites = null }) => {
     try {
         const imgFile = path.join(directories.characters, item);
         const charStat = fs.statSync(imgFile);
@@ -505,13 +555,24 @@ const processCharacter = async (item, directories, { shallow, summary = false, f
             }),
         });
         if (summary) {
-            let cached = aibarSummaryCache.get(cacheKey);
-            if (!cached) {
-                cached = readPersistentSummary(cacheKey);
-                if (cached) aibarSummaryCache.set(cacheKey, cached);
+            let parsedCached = aibarParsedSummaryCache.get(cacheKey);
+            if (!parsedCached) {
+                let rawCached = aibarSummaryCache.get(cacheKey)
+                    || persistentMap?.get(cacheKey)
+                    || (!persistentMap ? readPersistentSummary(cacheKey) : undefined);
+                if (!rawCached) {
+                    // Instant zero-latency fallback to compatible v2 cached summaries so upgrades never freeze cold lists.
+                    const compatKey = JSON.stringify([imgFile, charStat.size, charStat.mtimeMs, charStat.ctimeMs, AIBAR_SUMMARY_COMPAT_VERSION]);
+                    rawCached = persistentMap?.get(compatKey) || (!persistentMap ? readPersistentSummary(compatKey) : undefined);
+                }
+                if (rawCached) {
+                    aibarSummaryCache.set(cacheKey, rawCached);
+                    parsedCached = JSON.parse(rawCached);
+                    rememberParsedSummary(cacheKey, parsedCached);
+                }
             }
-            if (cached) {
-                return withIntro({ ...JSON.parse(cached), chat_size: chatSize, date_last_chat: dateLastChat });
+            if (parsedCached) {
+                return withIntro({ ...parsedCached, chat_size: chatSize, date_last_chat: dateLastChat });
             }
         }
         // Yield before cold PNG/JSON parsing so large batch refreshes never starve the event loop.
@@ -532,7 +593,12 @@ const processCharacter = async (item, directories, { shallow, summary = false, f
             const result = toAibarCharacterSummary(character);
             const serialized = JSON.stringify(result);
             aibarSummaryCache.set(cacheKey, serialized);
-            writePersistentSummary(cacheKey, serialized);
+            rememberParsedSummary(cacheKey, result);
+            if (pendingWrites) {
+                pendingWrites.push([cacheKey, serialized]);
+            } else {
+                writePersistentSummariesBatch([[cacheKey, serialized]]);
+            }
             return withIntro(result);
         }
         if (fingerprint) {
@@ -1590,33 +1656,73 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
  * @param  {import("express").Response} response The HTTP response object.
  * @return {void}
  */
+function scanCharacterList(directories, format) {
+    const flightKey = `${directories.characters}:${format}`;
+    let pending = inFlightCharacterLists.get(flightKey);
+    if (!pending) {
+        pending = (async () => {
+            if (!directories?.characters || !fs.existsSync(directories.characters)) return [];
+            const files = fs.readdirSync(directories.characters);
+            const pngFiles = files.filter(file => file.endsWith('.png'));
+            const isSummary = format === 'aibar-summary';
+            const persistentMap = isSummary ? loadPersistentSummariesForDirectory(directories.characters) : null;
+            const pendingWrites = isSummary ? [] : null;
+            const processed = await mapWithConcurrency(
+                pngFiles,
+                CHARACTER_LIST_CONCURRENCY,
+                file => processCharacter(file, directories, {
+                    shallow: useShallowCharacters,
+                    summary: isSummary,
+                    persistentMap,
+                    pendingWrites,
+                }),
+            );
+            if (pendingWrites?.length) {
+                writePersistentSummariesBatch(pendingWrites);
+            }
+            return processed.filter(c => c.name);
+        })().finally(() => {
+            if (inFlightCharacterLists.get(flightKey) === pending) {
+                inFlightCharacterLists.delete(flightKey);
+            }
+        });
+        inFlightCharacterLists.set(flightKey, pending);
+    }
+    return pending;
+}
+
+let startupWarmupScheduled = false;
+serverEvents.on(EVENT_NAMES.SERVER_STARTED, () => {
+    if (startupWarmupScheduled) return;
+    startupWarmupScheduled = true;
+    const timer = setTimeout(async () => {
+        try {
+            const handles = await getAllUserHandles();
+            for (const handle of handles) {
+                const directories = getUserDirectories(handle);
+                const list = await scanCharacterList(directories, 'aibar-summary').catch(() => []);
+                // Gently pre-warm missing 512x512 WebP covers inside the background worker_threads pool
+                // one at a time so subsequent scrolling streams static files from disk in <2ms.
+                for (const item of list) {
+                    if (!item?.avatar) continue;
+                    await ensureCharacterCover(directories, item.avatar).catch(() => {});
+                    await new Promise((resolve) => {
+                        const t = setTimeout(resolve, 15);
+                        t.unref?.();
+                    });
+                }
+            }
+        } catch (err) {
+            console.warn('[AIBAR] Background character cache warmup skipped:', err instanceof Error ? err.message : err);
+        }
+    }, 1500);
+    timer.unref?.();
+});
+
 router.post('/all', async function (request, response) {
     try {
         const format = request.body?.format === 'aibar-summary' ? 'aibar-summary' : 'full';
-        const flightKey = `${request.user.directories.characters}:${format}`;
-        let pending = inFlightCharacterLists.get(flightKey);
-        if (!pending) {
-            const directories = request.user.directories;
-            pending = (async () => {
-                const files = fs.readdirSync(directories.characters);
-                const pngFiles = files.filter(file => file.endsWith('.png'));
-                const processed = await mapWithConcurrency(
-                    pngFiles,
-                    CHARACTER_LIST_CONCURRENCY,
-                    file => processCharacter(file, directories, {
-                        shallow: useShallowCharacters,
-                        summary: format === 'aibar-summary',
-                    }),
-                );
-                return processed.filter(c => c.name);
-            })().finally(() => {
-                if (inFlightCharacterLists.get(flightKey) === pending) {
-                    inFlightCharacterLists.delete(flightKey);
-                }
-            });
-            inFlightCharacterLists.set(flightKey, pending);
-        }
-        const data = await pending;
+        const data = await scanCharacterList(request.user.directories, format);
         return response.send(data);
     } catch (err) {
         console.error(err);

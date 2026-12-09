@@ -1,10 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import imageSize from 'image-size';
-import { sync as writeFileAtomic } from 'write-file-atomic';
-import { Jimp } from './jimp.js';
-import { readPixelOnlyPngFromFile } from './aibar-png-chunks.js';
+
+import { runSharedImageJob } from './aibar-image-pool.js';
 
 const MAX_COVER_DIMENSION = 8192;
 const MAX_COVER_PIXELS = 25_000_000;
@@ -12,10 +10,7 @@ const COVER_DIR_NAME = 'aibar-covers-512-v1';
 const NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1000;
 const NEGATIVE_CACHE_MAX = 1024;
 
-const jobs = new Map();
 const failedCovers = new Map();
-const queue = [];
-let active = 0;
 
 function hash(value) {
     return crypto.createHash('sha256').update(value).digest('hex');
@@ -43,17 +38,6 @@ function getNegativeFailure(key) {
     return entry;
 }
 
-function drain() {
-    while (active < 4 && queue.length) {
-        const item = queue.shift();
-        active += 1;
-        Promise.resolve().then(item.task).then(item.resolve, item.reject).finally(() => {
-            active -= 1;
-            drain();
-        });
-    }
-}
-
 function pruneSiblingCovers(coverDir, prefix, keepBasename = '') {
     if (!fs.existsSync(coverDir)) return;
     try {
@@ -71,6 +55,15 @@ function pruneSiblingCovers(coverDir, prefix, keepBasename = '') {
     }
 }
 
+function resolveAbortSignal(signalOrOptions) {
+    if (!signalOrOptions || typeof signalOrOptions !== 'object') return undefined;
+    if ('aborted' in signalOrOptions) return signalOrOptions;
+    if (signalOrOptions.signal && typeof signalOrOptions.signal === 'object' && 'aborted' in signalOrOptions.signal) {
+        return signalOrOptions.signal;
+    }
+    return undefined;
+}
+
 /**
  * Remove all cached 512x512 WebP covers for a character filename.
  * @param {import('./users.js').UserDirectoryList} directories
@@ -84,12 +77,16 @@ export function invalidateCharacterCovers(directories, file) {
 
 /**
  * Return a cached, metadata-free cover for an authenticated user's character.
- * Source file stats version the cache, including avatar edits and same-name replacements.
+ * Heavy PNG/WebP decoding and resizing execute inside the background worker_threads
+ * pool so the Express event loop never blocks, and disconnected HTTP clients cancel
+ * queued jobs before consuming CPU.
+ *
  * @param {import('./users.js').UserDirectoryList} directories User directories
  * @param {string} file Validated character filename
+ * @param {AbortSignal | { signal?: AbortSignal } | string} [signalOrOptions] Optional abort signal
  * @returns {Promise<string>} Absolute WebP path
  */
-export async function ensureCharacterCover(directories, file) {
+export async function ensureCharacterCover(directories, file, signalOrOptions) {
     if (!file || path.basename(file) !== file) throw new Error('Invalid character filename');
     const source = path.resolve(directories.characters, file);
     // Always check the source first: a deleted card must not remain accessible via its cache.
@@ -112,32 +109,30 @@ export async function ensureCharacterCover(directories, file) {
         throw Object.assign(new Error(neg.message || 'Cover decode failed (cached)'), { status: 422 });
     }
 
-    if (jobs.has(destination)) return jobs.get(destination);
-    if (jobs.size >= 256) throw Object.assign(new Error('Cover queue is full'), { status: 503 });
-
-    const job = new Promise((resolve, reject) => {
-        queue.push({ resolve, reject, task: async () => {
-            try {
-                const raw = await readPixelOnlyPngFromFile(source);
-                const dims = imageSize(raw);
-                if (!dims?.width || !dims?.height || dims.width > MAX_COVER_DIMENSION || dims.height > MAX_COVER_DIMENSION || (dims.width * dims.height) > MAX_COVER_PIXELS) {
-                    throw new Error('Character image dimensions exceed safe decoding limits');
-                }
-                const image = await Jimp.read(raw);
-                image.cover({ w: 512, h: 512 });
-                const buffer = await image.getBuffer('image/webp', { quality: 85 });
-                fs.mkdirSync(coverDir, { recursive: true, mode: 0o750 });
-                writeFileAtomic(destination, buffer, { mode: 0o640 });
-                pruneSiblingCovers(coverDir, prefix, basename);
-                failedCovers.delete(destination);
-                return destination;
-            } catch (error) {
-                recordNegativeFailure(destination, error instanceof Error ? error.message : 'Cover decode failed');
-                throw Object.assign(error instanceof Error ? error : new Error(String(error)), { status: 422 });
-            }
-        } });
-    }).finally(() => jobs.delete(destination));
-    jobs.set(destination, job);
-    drain();
-    return job;
+    const signal = resolveAbortSignal(signalOrOptions);
+    try {
+        await runSharedImageJob(
+            `cover:${destination}`,
+            'cover',
+            {
+                sourcePath: source,
+                destinationPath: destination,
+                width: 512,
+                height: 512,
+                quality: 85,
+                maxDimension: MAX_COVER_DIMENSION,
+                maxPixels: MAX_COVER_PIXELS,
+            },
+            signal,
+        );
+        pruneSiblingCovers(coverDir, prefix, basename);
+        failedCovers.delete(destination);
+        return destination;
+    } catch (error) {
+        if (error?.name === 'AbortError' || error?.status === 503) {
+            throw error;
+        }
+        recordNegativeFailure(destination, error instanceof Error ? error.message : 'Cover decode failed');
+        throw Object.assign(error instanceof Error ? error : new Error(String(error)), { status: 422 });
+    }
 }

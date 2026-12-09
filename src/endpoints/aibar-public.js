@@ -11,7 +11,7 @@ import {
     provisionRegistrationAccount,
     rollbackRegistrationAccount,
 } from '../aibar-registration.js';
-import { getPasswordHash, getPasswordSalt, getAllUserHandles, getUserAvatar } from '../users.js';
+import { getPasswordHash, getPasswordSalt, getAllUserHandles } from '../users.js';
 import { getIpAddress, retryAfter } from '../express-common.js';
 import { getConfigValue } from '../util.js';
 
@@ -70,7 +70,7 @@ router.get('/bootstrap', async (request, response) => {
             ? {
                 handle: profile.handle,
                 name: profile.name,
-                avatar: await getUserAvatar(profile.handle),
+                avatar: '',
                 admin: Boolean(profile.admin),
                 password: Boolean(profile.password),
                 created: profile.created,

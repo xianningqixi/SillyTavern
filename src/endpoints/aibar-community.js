@@ -33,6 +33,7 @@ import {
     ensureCommunityCoverPreview,
     removeCommunityCoverPreviews,
 } from '../aibar-community-previews.js';
+import { createHttpDisconnectSignal } from '../aibar-image-pool.js';
 import { router as discordImportRouter } from './aibar-discord-import.js';
 import { router as registrationReviewRouter } from './aibar-registration-review.js';
 
@@ -500,15 +501,19 @@ router.get('/works/version/:versionId/:kind', async (request, response) => {
         ) return response.sendStatus(404);
 
         if (kind === 'cover_path' && version.type !== 'mod') {
+            const disconnectSignal = createHttpDisconnectSignal(request, response);
             try {
                 const preview = await ensureCommunityCoverPreview({
                     workId: version.work_id,
                     versionId: request.params.versionId,
                     coverPath: version.file_path,
+                    signal: disconnectSignal,
                 });
+                if (response.writableEnded || response.destroyed) return;
                 response.setHeader('Cache-Control', IMMUTABLE_COVER_CACHE_CONTROL);
                 return response.sendFile(preview.path);
             } catch (error) {
+                if (error?.name === 'AbortError' || response.writableEnded || response.destroyed) return;
                 console.warn(`AIBAR cover preview failed for version ${request.params.versionId}:`, error instanceof Error ? error.message : error);
                 // Never leak or stream a multi-megabyte raw character card PNG as a cover image fallback.
                 const rawPath = resolveCommunityAsset(version.file_path);
