@@ -3,11 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import express from 'express';
+import fetch from 'node-fetch';
 import sanitize from 'sanitize-filename';
 import { sync as writeFileSyncAtomic } from 'write-file-atomic';
 
 import { DEFAULT_AVATAR_PATH } from '../constants.js';
 import { publicError, publicErrorStatus } from '../aibar-errors.js';
+import { PrivateRequestAgent } from '../private-request-filter.js';
 import { createUserRateLimiter } from '../aibar-rate-limit.js';
 import { getCommunityDb } from '../aibar-community-db.js';
 import {
@@ -42,6 +44,19 @@ const MAX_WORLD_ENTRIES = 120;
 const MAX_WORLD_JSON_BYTES = 512 * 1024;
 const MAX_BUNDLE_MODS = 16;
 const MAX_BATCH_ITEMS = 10;
+const FENGYUE_PAGE_HOSTS = new Set(['aifuck.cc', 'www.aifuck.cc', 'aigirlfriend.baby', 'www.aigirlfriend.baby']);
+const FETCH_SOURCE_MAX_HTML_BYTES = 2 * 1024 * 1024;
+const FETCH_SOURCE_MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const FETCH_SOURCE_TIMEOUT_MS = 15_000;
+const FETCH_SOURCE_MAX_REDIRECTS = 3;
+
+const safePublicAgent = new PrivateRequestAgent({
+    privateAddressWhitelist: [],
+    logBlocked: true,
+    logAllowed: false,
+    allowUnresolvedHosts: false,
+    enableKeepAlive: false,
+});
 
 export const DEFAULT_SCRIPT_HOST_RULES = '你担任主持人和共同编剧，描写环境，扮演非玩家角色。玩家发出台词或行动时，演出人物的回应，把下一项决定留给玩家。玩家说“让她……”“跳到……”或使用【导演】时，照指定的人物、地点、事件与结果直接写下一幕。玩家说“改成……”或使用【修订】时，只替换点名的事实，保留同一场景的其他条件，之后沿用修订版。不要把创作指令写成角色听到的台词。';
 
@@ -49,6 +64,12 @@ const scriptBundleInstallLimiter = createUserRateLimiter({
     points: 20,
     duration: 60,
     message: '互动剧本导入过于频繁，请稍后再试',
+});
+
+const scriptSourceFetchLimiter = createUserRateLimiter({
+    points: 20,
+    duration: 60,
+    message: '外部页面解析过于频繁，请稍后再试',
 });
 
 export class ScriptBundleError extends Error {
@@ -693,6 +714,533 @@ router.post('/script-bundles/install-batch', scriptBundleInstallLimiter, require
         console.error('AIBAR script bundle batch install failed:', error);
         return response.status(publicErrorStatus(error)).json({
             error: publicError(error, '批量导入互动剧本失败'),
+        });
+    }
+});
+
+export function validateFengyueSourceUrl(rawUrl) {
+    const text = cleanText(rawUrl, '卡片链接', 1024, { allowEmpty: false, allowNewlines: false });
+    let parsed;
+    try {
+        parsed = new URL(text);
+    } catch {
+        throw new ScriptBundleError('请输入有效的 HTTPS 链接');
+    }
+    if (
+        parsed.protocol !== 'https:'
+        || parsed.username
+        || parsed.password
+        || parsed.port
+        || !FENGYUE_PAGE_HOSTS.has(parsed.hostname.toLowerCase())
+    ) {
+        throw new ScriptBundleError('仅支持 AI 风月 (aifuck.cc / aigirlfriend.baby) 的标准 HTTPS 链接');
+    }
+    parsed.hash = '';
+    const allowedParams = new Set(['ranking', 'display', 'id', 'tab', 'page', 'category', 'tag', 'q', 'sort']);
+    for (const key of [...parsed.searchParams.keys()]) {
+        if (!allowedParams.has(key)) parsed.searchParams.delete(key);
+    }
+    return parsed;
+}
+
+function extractAppIdFromPathname(pathname) {
+    const uuidMatch = String(pathname || '').match(/\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i);
+    if (uuidMatch) return uuidMatch[1].toLowerCase();
+    const routeMatch = String(pathname || '').match(/\/(?:[a-z]{2}(?:-[A-Z]{2})?\/)?(?:explore\/(?:apps|characters|installed)|apps?|characters?)\/([A-Za-z0-9._:-]{4,120})(?:\/|$)/i);
+    return routeMatch ? routeMatch[1] : '';
+}
+
+function isExploreListingPathname(pathname) {
+    return /^\/(?:[a-z]{2}(?:-[A-Z]{2})?\/)?explore(?:\/(?:apps|characters))?\/?$/i.test(String(pathname || ''));
+}
+
+function decodeHtmlEntities(input) {
+    return String(input || '')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&amp;/gi, '&')
+        .replace(/&lt;/gi, '<')
+        .replace(/&gt;/gi, '>')
+        .replace(/&quot;/gi, '"')
+        .replace(/&#39;|&#x27;/gi, '\'')
+        .replace(/&#(\d+);/g, (_m, dec) => {
+            const code = Number(dec);
+            return Number.isFinite(code) && code > 31 && code < 0x10ffff ? String.fromCodePoint(code) : '';
+        });
+}
+
+function stripSiteTitleSuffix(title) {
+    return String(title || '')
+        .replace(/\s*(?:[-|｜·—]\s*(?:AI\s*风月|AI风月|AIFuck|aifuck\.cc|aigirlfriend\.baby))+$/i, '')
+        .trim();
+}
+
+function extractMetaMap(html) {
+    const meta = new Map();
+    const tagRe = /<meta\b[^>]*>/gi;
+    let match;
+    while ((match = tagRe.exec(html)) !== null) {
+        const tag = match[0];
+        const keyMatch = tag.match(/\b(?:property|name)\s*=\s*["']([^"']+)["']/i);
+        const valMatch = tag.match(/\bcontent\s*=\s*["']([^"']*)["']/i);
+        if (keyMatch && valMatch) {
+            const key = keyMatch[1].toLowerCase().trim();
+            const val = decodeHtmlEntities(valMatch[1]).trim();
+            if (val && !meta.has(key)) meta.set(key, val);
+        }
+    }
+    return meta;
+}
+
+function htmlToReadableText(html) {
+    const mainMatch = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/i);
+    const bodyMatch = html.match(/<body\b[^>]*>([\s\S]*?)<\/body>/i);
+    let fragment = mainMatch?.[1] || bodyMatch?.[1] || html;
+    fragment = fragment
+        .replace(/<(?:script|style|svg|noscript|iframe|nav|footer)\b[^>]*>[\s\S]*?<\/(?:script|style|svg|noscript|iframe|nav|footer)>/gi, ' ')
+        .replace(/<(?:br|hr)\s*\/?>/gi, '\n')
+        .replace(/<\/(?:p|div|section|article|li|h[1-6]|tr|blockquote|summary|details)>/gi, '\n');
+    fragment = fragment.replace(/<[^>]+>/g, ' ');
+    return decodeHtmlEntities(fragment)
+        .replace(/[ \t]+/g, ' ')
+        .replace(/\n[ \t]+/g, '\n')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim()
+        .slice(0, 18_000);
+}
+
+function collectStructuredObjectsFromNextHtml(html) {
+    const parsedObjects = [];
+    const nextDataMatch = html.match(/<script\b[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
+    if (nextDataMatch?.[1]) {
+        const obj = safeJson(nextDataMatch[1].trim(), null);
+        if (obj) parsedObjects.push(obj);
+    }
+
+    const flightRe = /self\.__next_f\.push\(\[\s*\d+\s*,\s*("(?:\\.|[^"\\])*")\s*\]\)/g;
+    let match;
+    let combinedFlight = '';
+    while ((match = flightRe.exec(html)) !== null) {
+        const strChunk = safeJson(match[1], '');
+        if (typeof strChunk === 'string' && strChunk) {
+            combinedFlight += strChunk;
+        }
+    }
+    if (combinedFlight) {
+        for (const line of combinedFlight.split('\n')) {
+            const colonIdx = line.indexOf(':');
+            if (colonIdx < 0) continue;
+            const jsonPart = line.slice(colonIdx + 1).trim();
+            if ((jsonPart.startsWith('{') && jsonPart.endsWith('}')) || (jsonPart.startsWith('[') && jsonPart.endsWith(']'))) {
+                const parsed = safeJson(jsonPart, null);
+                if (parsed) parsedObjects.push(parsed);
+            }
+        }
+    }
+    return parsedObjects;
+}
+
+function harvestCandidatesFromJson(roots, baseUrl) {
+    const byId = new Map();
+    const detailNotes = [];
+    const visited = new Set();
+
+    function walk(node, depth = 0) {
+        if (!node || typeof node !== 'object' || depth > 14 || visited.has(node)) return;
+        visited.add(node);
+        if (Array.isArray(node)) {
+            for (const item of node) walk(item, depth + 1);
+            return;
+        }
+
+        const rawId = typeof node.id === 'string' ? node.id.trim()
+            : typeof node.appId === 'string' ? node.appId.trim()
+                : typeof node.app_id === 'string' ? node.app_id.trim()
+                    : typeof node.uuid === 'string' ? node.uuid.trim()
+                        : '';
+        const rawTitle = typeof node.title === 'string' ? node.title.trim()
+            : typeof node.name === 'string' ? node.name.trim()
+                : '';
+        const rawSummary = typeof node.description === 'string' ? node.description.trim()
+            : typeof node.summary === 'string' ? node.summary.trim()
+                : typeof node.intro === 'string' ? node.intro.trim()
+                    : typeof node.bio === 'string' ? node.bio.trim()
+                        : '';
+
+        if (rawId && rawTitle && /^[A-Za-z0-9._:-]{6,120}$/.test(rawId) && rawTitle.length <= 160) {
+            const rawTags = Array.isArray(node.tags)
+                ? node.tags.map(t => (typeof t === 'string' ? t : typeof t?.name === 'string' ? t.name : '')).map(s => s.trim()).filter(Boolean)
+                : [];
+            const rawAuthor = typeof node.authorName === 'string' ? node.authorName.trim()
+                : typeof node.author === 'string' ? node.author.trim()
+                    : typeof node.creator?.name === 'string' ? node.creator.name.trim()
+                        : typeof node.user?.name === 'string' ? node.user.name.trim()
+                            : '';
+            const rawCover = typeof node.cover === 'string' ? node.cover.trim()
+                : typeof node.coverUrl === 'string' ? node.coverUrl.trim()
+                    : typeof node.avatar === 'string' ? node.avatar.trim()
+                        : typeof node.image === 'string' ? node.image.trim()
+                            : '';
+            let coverUrl = '';
+            if (rawCover) {
+                try {
+                    const resolved = new URL(rawCover, baseUrl);
+                    if (resolved.protocol === 'https:') coverUrl = resolved.toString();
+                } catch {
+                    // ignore invalid cover url
+                }
+            }
+            const kindPath = String(baseUrl.pathname).includes('/characters') ? 'characters' : 'apps';
+            const itemUrl = new URL(`/zh/explore/${kindPath}/${encodeURIComponent(rawId)}`, baseUrl.origin).toString();
+
+            const prev = byId.get(rawId);
+            byId.set(rawId, {
+                appId: rawId,
+                title: rawTitle || prev?.title || '',
+                summary: (rawSummary.length > (prev?.summary?.length || 0) ? rawSummary : prev?.summary || '').slice(0, 600),
+                authorName: rawAuthor || prev?.authorName || '',
+                tags: [...new Set([...(prev?.tags || []), ...rawTags])].slice(0, 12),
+                coverUrl: coverUrl || prev?.coverUrl || '',
+                sourceUrl: prev?.sourceUrl || itemUrl,
+            });
+        }
+
+        for (const extraKey of ['greeting', 'first_mes', 'opening', 'scenario', 'system_prompt', 'prompt', 'rules']) {
+            if (typeof node[extraKey] === 'string' && node[extraKey].trim().length > 10) {
+                detailNotes.push(`【${extraKey}】\n${node[extraKey].trim().slice(0, 4000)}`);
+            }
+        }
+
+        for (const value of Object.values(node)) {
+            if (value && typeof value === 'object') walk(value, depth + 1);
+        }
+    }
+
+    for (const root of roots) walk(root, 0);
+    return { items: [...byId.values()], detailNotes };
+}
+
+function harvestCandidatesFromAnchors(html, baseUrl) {
+    const items = new Map();
+    const anchorRe = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+    let match;
+    while ((match = anchorRe.exec(html)) !== null) {
+        const href = decodeHtmlEntities(match[1]).trim();
+        let resolved;
+        try {
+            resolved = new URL(href, baseUrl.origin);
+        } catch {
+            continue;
+        }
+        if (!FENGYUE_PAGE_HOSTS.has(resolved.hostname.toLowerCase())) continue;
+        const appId = extractAppIdFromPathname(resolved.pathname);
+        if (!appId) continue;
+
+        const innerHtml = match[2];
+        const imgMatch = innerHtml.match(/<img\b[^>]*src=["']([^"']+)["']/i);
+        let coverUrl = '';
+        if (imgMatch?.[1]) {
+            try {
+                const imgUrl = new URL(decodeHtmlEntities(imgMatch[1]), baseUrl.origin);
+                if (imgUrl.protocol === 'https:') coverUrl = imgUrl.toString();
+            } catch {
+                // ignore
+            }
+        }
+        const headingMatch = innerHtml.match(/<h[1-6]\b[^>]*>([\s\S]*?)<\/h[1-6]>/i);
+        const rawText = decodeHtmlEntities(innerHtml.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+        const headingText = headingMatch
+            ? decodeHtmlEntities(headingMatch[1].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim()
+            : '';
+        const title = (headingText || rawText.split(/[·｜|\n]/)[0] || '').trim().slice(0, 120);
+        if (!title || title.length < 2) continue;
+        const summary = headingText && rawText.startsWith(headingText)
+            ? rawText.slice(headingText.length).trim().slice(0, 300)
+            : rawText.slice(title.length).trim().slice(0, 300);
+
+        resolved.hash = '';
+        resolved.search = '';
+        if (!items.has(appId)) {
+            items.set(appId, {
+                appId,
+                title,
+                summary,
+                authorName: '',
+                tags: [],
+                coverUrl,
+                sourceUrl: resolved.toString(),
+            });
+        }
+    }
+    return [...items.values()];
+}
+
+function isAntiBotOrLoginGate(status, headers, html, finalUrl) {
+    if ([401, 403, 429, 503].includes(status)) return true;
+    if (headers?.get?.('cf-mitigated')) return true;
+    if (/\/(?:login|sign-?in|auth)(?:\/|$)/i.test(finalUrl.pathname)) return true;
+    const snippet = String(html || '').slice(0, 16_384);
+    if (/<title>\s*(?:Just a moment\.\.\.|Attention Required!\s*\|\s*Cloudflare|请稍候\.\.\.)\s*<\/title>/i.test(snippet)) {
+        return true;
+    }
+    if (/cf-turnstile|\/cdn-cgi\/challenge-platform\//i.test(snippet) && snippet.length < 32_768) {
+        return true;
+    }
+    return false;
+}
+
+async function fetchStreamedBuffer(targetUrl, {
+    fetchImpl = fetch,
+    maxBytes,
+    accept,
+    validateRedirectUrl,
+}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FETCH_SOURCE_TIMEOUT_MS);
+    let currentUrl = targetUrl;
+    let upstream = null;
+    try {
+        for (let hop = 0; hop <= FETCH_SOURCE_MAX_REDIRECTS; hop += 1) {
+            upstream = await fetchImpl(currentUrl.toString(), {
+                method: 'GET',
+                redirect: 'manual',
+                signal: controller.signal,
+                ...(fetchImpl === fetch ? { agent: safePublicAgent } : {}),
+                headers: {
+                    Accept: accept,
+                    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+                    'User-Agent': 'Mozilla/5.0 (compatible; AIBAR-Importer/1.0)',
+                },
+            });
+            if (![301, 302, 303, 307, 308].includes(upstream.status)) break;
+            if (hop === FETCH_SOURCE_MAX_REDIRECTS) {
+                upstream.body?.destroy?.();
+                throw new ScriptBundleError('目标链接重定向次数过多', 502);
+            }
+            const location = upstream.headers.get('location');
+            upstream.body?.destroy?.();
+            if (!location) throw new ScriptBundleError('目标链接重定向无效', 502);
+            currentUrl = validateRedirectUrl(new URL(location, currentUrl));
+        }
+
+        const chunks = [];
+        let total = 0;
+        if (upstream?.body) {
+            if (typeof upstream.body[Symbol.asyncIterator] === 'function') {
+                for await (const chunk of upstream.body) {
+                    const buf = Buffer.from(chunk);
+                    total += buf.byteLength;
+                    if (total > maxBytes) {
+                        upstream.body?.destroy?.();
+                        throw new ScriptBundleError('外部页面响应体积超出安全上限', 413);
+                    }
+                    chunks.push(buf);
+                }
+            } else if (typeof upstream.arrayBuffer === 'function') {
+                const ab = await upstream.arrayBuffer();
+                if (ab.byteLength > maxBytes) {
+                    throw new ScriptBundleError('外部页面响应体积超出安全上限', 413);
+                }
+                chunks.push(Buffer.from(ab));
+                total = ab.byteLength;
+            }
+        }
+        return {
+            status: upstream?.status || 502,
+            headers: upstream?.headers,
+            finalUrl: currentUrl,
+            buffer: Buffer.concat(chunks, total),
+        };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function tryFetchSafeCoverDataUrl(coverUrl, fetchImpl = fetch) {
+    if (!coverUrl) return '';
+    let parsed;
+    try {
+        parsed = new URL(coverUrl);
+    } catch {
+        return '';
+    }
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return '';
+    try {
+        const res = await fetchStreamedBuffer(parsed, {
+            fetchImpl,
+            maxBytes: FETCH_SOURCE_MAX_IMAGE_BYTES,
+            accept: 'image/png,image/jpeg,image/webp,image/*;q=0.8',
+            validateRedirectUrl: (next) => {
+                if (next.protocol !== 'https:' || next.username || next.password || next.port) {
+                    throw new ScriptBundleError('Invalid cover redirect');
+                }
+                return next;
+            },
+        });
+        if (res.status < 200 || res.status >= 300 || !res.buffer.length) return '';
+        const base64 = res.buffer.toString('base64');
+        const sniffed = parseImageData(base64);
+        const mime = sniffed.format === 'jpg' ? 'image/jpeg' : `image/${sniffed.format}`;
+        return `data:${mime};base64,${base64}`;
+    } catch {
+        return '';
+    }
+}
+
+export async function fetchAndParseFengyueSource(rawUrl, { fetchImpl = fetch } = {}) {
+    const validatedUrl = validateFengyueSourceUrl(rawUrl);
+    const requestedAppId = extractAppIdFromPathname(validatedUrl.pathname) || validatedUrl.searchParams.get('id') || '';
+
+    let fetched;
+    try {
+        fetched = await fetchStreamedBuffer(validatedUrl, {
+            fetchImpl,
+            maxBytes: FETCH_SOURCE_MAX_HTML_BYTES,
+            accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+            validateRedirectUrl: (next) => {
+                // 允许跳转到同站点登录页以便上层识别 requires_paste，禁止跳出白名单域名
+                if (
+                    next.protocol !== 'https:'
+                    || next.username
+                    || next.password
+                    || next.port
+                    || !FENGYUE_PAGE_HOSTS.has(next.hostname.toLowerCase())
+                ) {
+                    throw new ScriptBundleError('目标链接跳转到非允许域名');
+                }
+                return next;
+            },
+        });
+    } catch (error) {
+        if (error instanceof ScriptBundleError) throw error;
+        return {
+            status: 'requires_paste',
+            sourceUrl: validatedUrl.toString(),
+            appId: requestedAppId,
+            reason: '服务器无法直连该外站链接；请在浏览器打开该页按 Ctrl+A 全选复制并粘贴到下方，即可一键自动生成落库。',
+        };
+    }
+
+    const html = fetched.buffer.toString('utf8');
+    if (isAntiBotOrLoginGate(fetched.status, fetched.headers, html, fetched.finalUrl)) {
+        return {
+            status: 'requires_paste',
+            sourceUrl: validatedUrl.toString(),
+            appId: requestedAppId,
+            reason: '该页面需要原站浏览器登录态或触发了站点防护；请在浏览器打开该页按 Ctrl+A 全选复制并粘贴到下方，即可一键自动生成落库。',
+        };
+    }
+    if (fetched.status < 200 || fetched.status >= 300) {
+        throw new ScriptBundleError(`读取卡片页面失败 (HTTP ${fetched.status})`, 502);
+    }
+
+    const meta = extractMetaMap(html);
+    const titleTagMatch = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+    const pageTitle = stripSiteTitleSuffix(
+        meta.get('og:title')
+        || meta.get('twitter:title')
+        || (titleTagMatch ? decodeHtmlEntities(titleTagMatch[1]) : ''),
+    );
+    const metaDesc = meta.get('og:description') || meta.get('description') || meta.get('twitter:description') || '';
+    const metaImage = meta.get('og:image') || meta.get('twitter:image') || '';
+
+    const nextObjects = collectStructuredObjectsFromNextHtml(html);
+    const fromJson = harvestCandidatesFromJson(nextObjects, fetched.finalUrl);
+    const fromAnchors = harvestCandidatesFromAnchors(html, fetched.finalUrl);
+
+    const mergedItemsMap = new Map();
+    for (const item of [...fromJson.items, ...fromAnchors]) {
+        const existing = mergedItemsMap.get(item.appId);
+        if (!existing) {
+            mergedItemsMap.set(item.appId, item);
+        } else {
+            mergedItemsMap.set(item.appId, {
+                ...existing,
+                title: existing.title || item.title,
+                summary: existing.summary.length >= item.summary.length ? existing.summary : item.summary,
+                authorName: existing.authorName || item.authorName,
+                tags: [...new Set([...existing.tags, ...item.tags])].slice(0, 12),
+                coverUrl: existing.coverUrl || item.coverUrl,
+                sourceUrl: existing.sourceUrl || item.sourceUrl,
+            });
+        }
+    }
+    const mergedItems = [...mergedItemsMap.values()];
+
+    if (isExploreListingPathname(fetched.finalUrl.pathname) && !requestedAppId) {
+        if (!mergedItems.length) {
+            return {
+                status: 'requires_paste',
+                sourceUrl: validatedUrl.toString(),
+                appId: '',
+                reason: '该榜单页未返回公开静态卡片列表（需浏览器会话渲染）；可直接粘贴单个卡片链接，或把页面内容复制粘贴到下方一键自动生成。',
+            };
+        }
+        return {
+            status: 'ok',
+            kind: 'list',
+            sourceUrl: validatedUrl.toString(),
+            title: pageTitle || '风月互动榜单',
+            items: mergedItems.slice(0, 40),
+        };
+    }
+
+    const finalAppId = requestedAppId
+        || extractAppIdFromPathname(fetched.finalUrl.pathname)
+        || (mergedItems.length === 1 ? mergedItems[0].appId : '');
+    const matchedItem = (finalAppId && mergedItemsMap.get(finalAppId)) || mergedItems[0] || null;
+    const readableText = htmlToReadableText(html);
+    const finalTitle = stripSiteTitleSuffix(matchedItem?.title || pageTitle);
+    const finalSummary = matchedItem?.summary || metaDesc;
+    const finalTags = matchedItem?.tags || [];
+    const finalAuthor = matchedItem?.authorName || '';
+
+    const combinedNotes = [
+        finalSummary ? `【简介】\n${finalSummary}` : '',
+        ...fromJson.detailNotes,
+        readableText ? `【页面可见内容】\n${readableText}` : '',
+    ].filter(Boolean).join('\n\n').slice(0, 18_000);
+
+    if (!finalTitle && combinedNotes.length < 20) {
+        return {
+            status: 'requires_paste',
+            sourceUrl: validatedUrl.toString(),
+            appId: finalAppId,
+            reason: '该页面属于登录后动态渲染页面；请在浏览器打开该页按 Ctrl+A 全选复制并粘贴到下方，即可一键自动生成落库。',
+        };
+    }
+
+    let resolvedCoverUrl = matchedItem?.coverUrl || '';
+    if (!resolvedCoverUrl && metaImage) {
+        try {
+            resolvedCoverUrl = new URL(metaImage, fetched.finalUrl.origin).toString();
+        } catch {
+            resolvedCoverUrl = '';
+        }
+    }
+    const coverDataUrl = await tryFetchSafeCoverDataUrl(resolvedCoverUrl, fetchImpl);
+
+    return {
+        status: 'ok',
+        kind: 'single',
+        sourceUrl: validatedUrl.toString(),
+        appId: finalAppId,
+        title: finalTitle || '未命名风月卡片',
+        authorName: finalAuthor,
+        summary: finalSummary,
+        tags: finalTags,
+        coverDataUrl,
+        rawNotes: combinedNotes,
+    };
+}
+
+router.post('/script-bundles/fetch-source', scriptSourceFetchLimiter, async (request, response) => {
+    try {
+        const result = await fetchAndParseFengyueSource(request.body?.url);
+        return response.json(result);
+    } catch (error) {
+        const status = error instanceof ScriptBundleError ? error.status : publicErrorStatus(error);
+        return response.status(status).json({
+            error: error instanceof ScriptBundleError ? error.message : publicError(error, '卡片链接解析失败'),
         });
     }
 });

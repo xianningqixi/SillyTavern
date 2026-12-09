@@ -207,6 +207,8 @@ class PrivateRequestAgent extends Agent {
  * @param {boolean} options.allowUnresolvedHosts Whether to allow requests to hosts that cannot be resolved.
  * @param {boolean} options.enableKeepAlive Whether to enable HTTP/HTTPS keep-alive.
  */
+export { PrivateRequestAgent };
+
 export default function initPrivateRequestFilter({ listen, enabled, privateAddressWhitelist, logBlocked, logAllowed, allowUnresolvedHosts, enableKeepAlive }) {
     if (!enabled) {
         if (listen) {

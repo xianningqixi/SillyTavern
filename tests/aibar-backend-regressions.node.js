@@ -3897,3 +3897,108 @@ test('script-bundles/install atomically installs 4-in-1 interactive script bundl
     assert.equal(batchRes.body.results[1].status, 'installed');
     assert.equal(batchRes.body.results[1].worldName, '');
 });
+
+test('fetchAndParseFengyueSource extracts single card SSR + cover, parses daily_rank list cards, honors anti-bot/login gates without bypass, and rejects non-allowlisted hosts', async () => {
+    const { fetchAndParseFengyueSource } = await import('../src/endpoints/aibar-script-bundles.js');
+    const tinyPng = fs.readFileSync(path.resolve('default/content/default_Seraphina.png'));
+
+    const mockFetch = async (url) => {
+        const u = String(url);
+        if (u.includes('/cover.png')) {
+            return {
+                status: 200,
+                headers: new Map([['content-type', 'image/png']]),
+                body: Readable.from([tinyPng]),
+            };
+        }
+        if (u.includes('explore/apps?ranking=daily_rank')) {
+            const listHtml = `<!doctype html><html><head><title>日榜 - AI 风月</title></head><body>
+                <script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+                    props: {
+                        pageProps: {
+                            apps: [
+                                {
+                                    id: '1ad4e5fd-7d79-4dd4-a3f3-d9581110c81a',
+                                    title: '亚朵｜双人互动大厅',
+                                    description: '两位常驻联系人的都市互动大厅',
+                                    tags: ['现代都市', '多角色'],
+                                    authorName: '亚朵作者',
+                                    cover: 'https://cdn.example.com/cover.png',
+                                },
+                                {
+                                    id: '2bd4e5fd-7d79-4dd4-a3f3-d9581110c81b',
+                                    title: '夜港委托事务所',
+                                    description: '多角色悬疑调查与邀约',
+                                    tags: ['悬疑'],
+                                },
+                            ],
+                        },
+                    },
+                })}</script>
+            </body></html>`;
+            return {
+                status: 200,
+                headers: new Map([['content-type', 'text/html']]),
+                body: Readable.from([Buffer.from(listHtml, 'utf8')]),
+            };
+        }
+        if (u.includes('1ad4e5fd-7d79-4dd4-a3f3-d9581110c81a')) {
+            const singleHtml = `<!doctype html><html><head>
+                <meta property="og:title" content="亚朵｜双人互动大厅 - AI 风月" />
+                <meta property="og:description" content="与林绵绵和李梦琪自由私聊邀约的互动大厅" />
+                <meta property="og:image" content="https://cdn.example.com/cover.png" />
+            </head><body><main>
+                <h1>亚朵｜双人互动大厅</h1>
+                <p>林绵绵（19岁，汉语言文学）与李梦琪（20岁，舞蹈专业）。包含大厅、消息、定制、预约、更新、我的六个入口。</p>
+            </main></body></html>`;
+            return {
+                status: 200,
+                headers: new Map([['content-type', 'text/html']]),
+                body: Readable.from([Buffer.from(singleHtml, 'utf8')]),
+            };
+        }
+        if (u.includes('gated-card')) {
+            return {
+                status: 403,
+                headers: new Map([['cf-mitigated', 'challenge']]),
+                body: Readable.from([Buffer.from('<html><head><title>Just a moment...</title></head></html>', 'utf8')]),
+            };
+        }
+        return { status: 404, headers: new Map(), body: Readable.from([]) };
+    };
+
+    // 1. 非白名单域名拒绝防 SSRF
+    await assert.rejects(
+        () => fetchAndParseFengyueSource('https://127.0.0.1/internal', { fetchImpl: mockFetch }),
+        /仅支持 AI 风月/,
+    );
+
+    // 2. 日榜链接自动提取候选卡片列表
+    const listRes = await fetchAndParseFengyueSource(
+        'https://aifuck.cc/zh/explore/apps?ranking=daily_rank&display=simple&secret=dropme',
+        { fetchImpl: mockFetch },
+    );
+    assert.equal(listRes.status, 'ok');
+    assert.equal(listRes.kind, 'list');
+    assert.equal(listRes.items.length, 2);
+    assert.equal(listRes.items[0].appId, '1ad4e5fd-7d79-4dd4-a3f3-d9581110c81a');
+    assert.equal(listRes.items[0].title, '亚朵｜双人互动大厅');
+
+    // 3. 单卡链接自动提取标题、正文与封面 base64
+    const singleRes = await fetchAndParseFengyueSource(
+        'https://aifuck.cc/zh/explore/apps/1ad4e5fd-7d79-4dd4-a3f3-d9581110c81a',
+        { fetchImpl: mockFetch },
+    );
+    assert.equal(singleRes.status, 'ok');
+    assert.equal(singleRes.kind, 'single');
+    assert.equal(singleRes.title, '亚朵｜双人互动大厅');
+    assert.match(singleRes.coverDataUrl, /^data:image\/png;base64,/);
+    assert.match(singleRes.rawNotes, /林绵绵/);
+
+    // 4. 登录态或站点防护页面诚实返回 requires_paste，不尝试绕过
+    const gatedRes = await fetchAndParseFengyueSource(
+        'https://aigirlfriend.baby/zh/explore/installed/gated-card',
+        { fetchImpl: mockFetch },
+    );
+    assert.equal(gatedRes.status, 'requires_paste');
+});
