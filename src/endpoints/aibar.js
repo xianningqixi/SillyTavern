@@ -33,7 +33,7 @@ const STORY_TAG_MAX_LENGTH = 100;
 // 列表接口最多返回最近的 200 个故事，超长封面在列表中省略，避免响应体无限膨胀。
 const STORY_LIST_MAX_STORIES = 200;
 const STORY_LIST_COVER_IMAGE_MAX_LENGTH = 65_536;
-const USER_STORY_MAX_COUNT = 500;
+export const USER_STORY_MAX_COUNT = 500;
 const USER_IMAGE_MAX_COUNT = 1000;
 // Community MOD ids can reach ~170 characters (source id + import suffix), so keep references intact.
 const STORY_REFERENCE_MAX_LENGTH = 200;
@@ -169,7 +169,7 @@ function getImagesDirectory(request) {
     return path.resolve(request.user.directories.root, 'aibar', 'images');
 }
 
-function ensureStoriesDirectory(request) {
+export function ensureStoriesDirectory(request) {
     const directory = getStoriesDirectory(request);
     fs.mkdirSync(directory, { recursive: true });
     return directory;
@@ -195,7 +195,7 @@ function normalizeImageId(value) {
     return id || randomUUID();
 }
 
-function getStoryPath(request, id) {
+export function getStoryPath(request, id) {
     const directory = ensureStoriesDirectory(request);
     const safeId = normalizeId(id);
     const filePath = path.join(directory, `${safeId}.json`);
@@ -235,7 +235,7 @@ function normalizeCoverImage(input, existing) {
     return value;
 }
 
-function normalizeStory(input, existing = {}) {
+export function normalizeStory(input, existing = {}) {
     const now = new Date().toISOString();
     const title = String(input.title || '').trim().slice(0, STORY_TITLE_MAX_LENGTH);
     const characterAvatar = String(input.characterAvatar || '').trim().slice(0, STORY_REFERENCE_MAX_LENGTH);
@@ -268,7 +268,7 @@ function normalizeStory(input, existing = {}) {
     };
 }
 
-const storySummaryCache = new Map();
+export const storySummaryCache = new Map();
 const STORY_SUMMARY_CACHE_MAX = 1024;
 
 function readCachedStorySummary(filePath, stat, fallbackId) {
@@ -328,7 +328,7 @@ function sniffImageFormat(buffer) {
     return '';
 }
 
-function parseImageData(input) {
+export function parseImageData(input) {
     const raw = String(input || '');
     const match = raw.match(/^data:([^;]+);base64,(.+)$/);
     const mimeType = match?.[1] || '';

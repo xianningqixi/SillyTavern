@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import express from 'express';
-import sanitize from 'sanitize-filename';
 import { sync as writeFileSyncAtomic } from 'write-file-atomic';
 
 import { publicError, publicErrorStatus } from '../aibar-errors.js';
@@ -11,23 +10,25 @@ import { createUserRateLimiter } from '../aibar-rate-limit.js';
 import { getCommunityDb, getCommunityRoot, hashInviteCode } from '../aibar-community-db.js';
 import {
     CommunityPublishError,
+    createRollbackJournal,
     getManagedWorkRow,
     getWorkRow,
+    installMods,
+    isSafePrivateFileName,
     normalizeModSnapshot,
     nowIso,
     publishCommunitySource,
-    readUserSettings,
     requestedStoryModIds,
     requestedStoryWorldName,
     resolveCommunityAsset,
     resolveStoryModDependencies,
     safeJson,
+    uniqueName,
     workSelect,
     workStats,
 } from '../aibar-community-shared.js';
 import { requireAdminMiddleware } from '../users.js';
 import { generateThumbnail } from './thumbnails.js';
-import { triggerAutoSave } from './settings.js';
 import { withUserLock } from '../aibar-user-locks.js';
 import {
     ensureCommunityCoverPreview,
@@ -35,6 +36,7 @@ import {
 } from '../aibar-community-previews.js';
 import { createHttpDisconnectSignal } from '../aibar-image-pool.js';
 import { router as discordImportRouter } from './aibar-discord-import.js';
+import { router as scriptBundlesRouter } from './aibar-script-bundles.js';
 import { router as registrationReviewRouter } from './aibar-registration-review.js';
 
 export { resolveStoryModDependencies } from '../aibar-community-shared.js';
@@ -44,6 +46,7 @@ export const router = express.Router();
 
 // Discord 导入路由原先直接注册在本文件最前部，这里无路径前缀合并挂载，保持既有匹配顺序。
 router.use(discordImportRouter);
+router.use(scriptBundlesRouter);
 
 const publishRateLimiter = createUserRateLimiter({ points: 12, duration: 60, message: '发布操作过于频繁，请稍后再试' });
 const launchRateLimiter = createUserRateLimiter({ points: 12, duration: 60, message: '启动操作过于频繁，请稍后再试' });
@@ -52,49 +55,6 @@ const commentRateLimiter = createUserRateLimiter({ points: 20, duration: 60, mes
 const MAX_PAGE_SIZE = 48;
 const WORK_VERSIONS_MAX_ITEMS = 50;
 const IMMUTABLE_COVER_CACHE_CONTROL = 'private, max-age=31536000, immutable';
-
-function createRollbackJournal() {
-    const capturedFiles = new Set();
-    const capturedDirectories = new Set();
-    const operations = [];
-    return {
-        captureFile(filePath) {
-            const resolved = path.resolve(filePath);
-            if (capturedFiles.has(resolved)) return;
-            capturedFiles.add(resolved);
-            const original = fs.existsSync(resolved) ? fs.readFileSync(resolved) : null;
-            operations.push(() => {
-                if (original === null) {
-                    fs.rmSync(resolved, { force: true });
-                    return;
-                }
-                fs.mkdirSync(path.dirname(resolved), { recursive: true });
-                writeFileSyncAtomic(resolved, original);
-            });
-        },
-        captureDirectory(directoryPath) {
-            const resolved = path.resolve(directoryPath);
-            if (capturedDirectories.has(resolved) || fs.existsSync(resolved)) return;
-            capturedDirectories.add(resolved);
-            operations.push(() => fs.rmSync(resolved, { recursive: true, force: true }));
-        },
-        commit() {
-            operations.length = 0;
-        },
-        rollback() {
-            const errors = [];
-            for (const operation of operations.reverse()) {
-                try {
-                    operation();
-                } catch (error) {
-                    errors.push(error);
-                }
-            }
-            operations.length = 0;
-            if (errors.length) throw new Error('Failed to roll back community launch files', { cause: errors[0] });
-        },
-    };
-}
 
 function resolveStoryWorldDependency(story, dependencies) {
     const worldName = requestedStoryWorldName(story);
@@ -105,79 +65,6 @@ function resolveStoryWorldDependency(story, dependencies) {
         throw new Error(`故事缺少有效的世界书依赖：${worldName.slice(0, 80)}`);
     }
     return { name: worldName, data: world.data };
-}
-
-function installMods(request, sourceMods, { skipInvalid = false, reuseAnyState = false, journal = null } = {}) {
-    const importedIds = new Map();
-    const installedMods = [];
-    if (!Array.isArray(sourceMods) || !sourceMods.length) return { importedIds, installedMods };
-
-    const { settingsPath, settings } = readUserSettings(request);
-    settings.aibar = settings.aibar && typeof settings.aibar === 'object' && !Array.isArray(settings.aibar)
-        ? settings.aibar
-        : {};
-    const existing = Array.isArray(settings.aibar.simple_ui_mods) ? settings.aibar.simple_ui_mods : [];
-    let changed = false;
-
-    for (const rawMod of sourceMods) {
-        let sourceMod;
-        try {
-            sourceMod = normalizeModSnapshot(rawMod);
-        } catch (error) {
-            if (skipInvalid) {
-                console.warn('AIBAR skipped invalid story MOD dependency:', error.message);
-                continue;
-            }
-            throw error;
-        }
-
-        const reusable = existing.find(mod => (
-            (reuseAnyState || (!mod.builtin && mod.enabled === false))
-            && mod.content === sourceMod.content
-            && mod.position === sourceMod.position
-        ));
-        if (reusable) {
-            importedIds.set(sourceMod.id, reusable.id);
-            installedMods.push({
-                ...normalizeModSnapshot(reusable),
-                enabled: reusable.enabled === true,
-                builtin: reusable.builtin === true,
-            });
-            continue;
-        }
-
-        let importedId = sourceMod.id;
-        while (existing.some(mod => mod.id === importedId)) {
-            importedId = `${sourceMod.id}-${crypto.randomUUID().slice(0, 8)}`;
-        }
-        const installed = { ...sourceMod, id: importedId, enabled: false, builtin: false };
-        existing.push(installed);
-        importedIds.set(sourceMod.id, importedId);
-        installedMods.push(installed);
-        changed = true;
-    }
-
-    if (changed) {
-        settings.aibar.simple_ui_mods = existing;
-        journal?.captureFile(settingsPath);
-        writeFileSyncAtomic(settingsPath, JSON.stringify(settings, null, 4), 'utf8');
-        if (request.user?.profile?.handle && request.user?.directories?.backups && fs.existsSync(request.user.directories.backups)) {
-            triggerAutoSave(request.user.profile.handle);
-        }
-    }
-    return { importedIds, installedMods };
-}
-
-function uniqueName(directory, preferred, extension) {
-    const raw = sanitize(String(preferred || '').trim());
-    const base = (raw.toLowerCase().endsWith(extension.toLowerCase()) ? raw.slice(0, -extension.length) : raw) || 'community-work';
-    let candidate = base;
-    let index = 2;
-    while (fs.existsSync(path.join(directory, `${candidate}${extension}`))) {
-        candidate = `${base}-${index}`;
-        index += 1;
-    }
-    return candidate;
 }
 
 function installStoryDependencies(request, dependencies, story, journal = null) {
@@ -666,16 +553,6 @@ router.post('/works/comments/delete', (request, response) => {
         return response.status(publicErrorStatus(error)).json({ error: publicError(error, '请求处理失败') });
     }
 });
-
-function isSafePrivateFileName(name, requiredSuffix = '') {
-    if (typeof name !== 'string' || !name || name.length > 240) return false;
-    if (name.includes('/') || name.includes('\\') || name.includes('..') || /[\u0000-\u001f\u007f]/.test(name)) {
-        return false;
-    }
-    if (path.basename(name) !== name) return false;
-    if (requiredSuffix && !name.toLowerCase().endsWith(requiredSuffix)) return false;
-    return true;
-}
 
 /**
  * 复用当前账号已经从同一社区作品版本复制过的私人角色卡/故事卡副本，
