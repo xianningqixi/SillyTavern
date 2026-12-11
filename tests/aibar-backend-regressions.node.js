@@ -556,7 +556,7 @@ async function invokeRoute(
     handler,
     requestBody,
     profile = { handle: 'admin', name: 'Admin', admin: true },
-    { params = {}, query = {}, file = undefined, userDirectories = directories } = {},
+    { params = {}, query = {}, file = undefined, userDirectories = directories, requestExtras = {} } = {},
 ) {
     const request = {
         body: requestBody,
@@ -569,6 +569,7 @@ async function invokeRoute(
             profile,
             directories: userDirectories,
         },
+        ...requestExtras,
     };
     const result = { status: 200, body: null, headers: {} };
     const response = {
@@ -4007,4 +4008,123 @@ test('fetchAndParseFengyueSource extracts single card SSR + cover, parses daily_
         { fetchImpl: mockFetch },
     );
     assert.equal(gatedRes.status, 'requires_paste');
+});
+
+test('/api/characters/all supports explicit shallow mode regardless of config.yaml, bounds oversized creator_notes, and degrades oversized full lists without 500 RangeError overflow', async () => {
+    const { write } = await import('../src/character-card-parser.js');
+    const allCharacters = getRouteHandler(charactersRouter, '/all');
+    const getCharacter = getRouteHandler(charactersRouter, '/get');
+    const root = fs.mkdtempSync(path.join(testRoot, 'shallow-overflow-'));
+    const userDirs = {
+        ...directories,
+        characters: path.join(root, 'characters'),
+        chats: path.join(root, 'chats'),
+    };
+    fs.mkdirSync(userDirs.characters, { recursive: true });
+    fs.mkdirSync(userDirs.chats, { recursive: true });
+
+    const png = fs.readFileSync(path.resolve('default/content/default_Seraphina.png'));
+    const hugeNotes = '注'.repeat(40000);
+    const makeCard = (name, extraText) => ({
+        spec: 'chara_card_v2',
+        spec_version: '2.0',
+        data: {
+            name,
+            description: `完整角色设定-${extraText}`,
+            personality: '冷静',
+            scenario: '测试场景',
+            first_mes: '你好，欢迎进入兼容运行时。',
+            mes_example: '',
+            creator_notes: hugeNotes,
+            tags: ['兼容运行时', 'MVU'],
+            character_book: {
+                name: `${name}-book`,
+                entries: [{ keys: ['线索'], content: '隐藏世界书条目'.repeat(200), enabled: true, insertion_order: 100 }],
+            },
+            extensions: {
+                fav: true,
+                world: '',
+                tavern_helper: { scripts: ['<script>console.log("heavy")</script>'.repeat(500)] },
+            },
+        },
+    });
+
+    fs.writeFileSync(
+        path.join(userDirs.characters, 'alpha.png'),
+        write(png, JSON.stringify(makeCard('Alpha Runtime', 'A'.repeat(8000)))),
+    );
+    fs.writeFileSync(
+        path.join(userDirs.characters, 'beta.png'),
+        write(png, JSON.stringify(makeCard('Beta Runtime', 'B'.repeat(8000)))),
+    );
+
+    // 1. Explicit { shallow: true } works even when performance.lazyLoadCharacters is false in config.yaml
+    const shallowRes = await invokeRoute(allCharacters, { shallow: true }, undefined, { userDirectories: userDirs });
+    assert.equal(shallowRes.status, 200);
+    assert.equal(shallowRes.body.length, 2);
+    for (const item of shallowRes.body) {
+        assert.equal(item.shallow, true);
+        assert.equal(item.json_data, undefined);
+        assert.equal(item.description, undefined);
+        assert.equal(item.data.description, undefined);
+        assert.equal(item.data.extensions.tavern_helper, undefined);
+        assert.equal(item.data.creator_notes.length, 32768);
+    }
+
+    // Full single-card read via /api/characters/get preserves untruncated creator_notes, character_book, and extensions
+    const fullAlpha = await invokeRoute(getCharacter, { avatar_url: 'alpha.png' }, undefined, { userDirectories: userDirs });
+    assert.equal(fullAlpha.status, 200);
+    assert.equal(fullAlpha.body.shallow, undefined);
+    assert.equal(fullAlpha.body.data.creator_notes.length, 40000);
+    assert.equal(fullAlpha.body.data.character_book.entries.length, 1);
+    assert.ok(fullAlpha.body.data.extensions.tavern_helper);
+
+    // Chat activity updates remain fresh on shallowCharacterCache hits
+    fs.mkdirSync(path.join(userDirs.chats, 'alpha'), { recursive: true });
+    fs.writeFileSync(path.join(userDirs.chats, 'alpha', 'main.jsonl'), '{"mes":"hi"}\n');
+    const cachedShallow = await invokeRoute(allCharacters, { shallow: true }, undefined, { userDirectories: userDirs });
+    const alphaCached = cachedShallow.body.find(item => item.avatar === 'alpha.png');
+    assert.ok(alphaCached.chat_size > 0);
+    assert.ok(alphaCached.date_last_chat > 0);
+
+    // 2. Legacy {} call exceeding full-list character budget automatically degrades to shallow: true instead of crashing V8
+    const autoDegraded = await invokeRoute(
+        allCharacters,
+        {},
+        undefined,
+        { userDirectories: userDirs, requestExtras: { aibarMaxFullListChars: 5000 } },
+    );
+    assert.equal(autoDegraded.status, 200);
+    assert.equal(autoDegraded.body.length, 2);
+    assert.equal(autoDegraded.body.every(item => item.shallow === true && item.json_data === undefined), true);
+
+    // 3. Even if Express JSON.stringify throws RangeError('Invalid string length') during send(), route recovers with shallow fallback
+    let sendCalls = 0;
+    let recoveredPayload = null;
+    let statusCode = 200;
+    await allCharacters(
+        {
+            body: {},
+            user: { profile: { handle: 'admin', name: 'Admin', admin: true }, directories: userDirs },
+        },
+        {
+            status(code) {
+                statusCode = code;
+                return this;
+            },
+            send(payload) {
+                sendCalls += 1;
+                if (sendCalls === 1) {
+                    throw new RangeError('Invalid string length');
+                }
+                recoveredPayload = payload;
+                return this;
+            },
+        },
+    );
+    assert.equal(statusCode, 200);
+    assert.equal(sendCalls, 2);
+    assert.equal(Array.isArray(recoveredPayload), true);
+    assert.equal(recoveredPayload.length, 2);
+    assert.equal(recoveredPayload.every(item => item.shallow === true), true);
 });

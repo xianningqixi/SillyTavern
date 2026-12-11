@@ -831,6 +831,18 @@ async function applyAibarCompatibilityHandoff() {
         return;
     }
 
+    await unshallowCharacter(characterId);
+    if (characters[characterId]?.shallow) {
+        setActiveCharacter(null);
+        setActiveGroup(null);
+        renderAibarCompatibilityBanner({
+            blocked: true,
+            returnTo: approval.returnTo,
+            detail: '角色详情加载失败，请刷新重试。',
+        });
+        return;
+    }
+
     // 旧的本机 TG 网页入口拥有自己的模型桥接，只处理显式携带 modelId 的 AIBAR 交接。
     if (Object.hasOwn(approval, 'modelId')) {
         try {
@@ -853,7 +865,6 @@ async function applyAibarCompatibilityHandoff() {
             renderAibarCompatibilityBanner({ blocked: true, returnTo: approval.returnTo, detail: error.message });
             return;
         }
-        await unshallowCharacter(characterId);
         const card = characters[characterId];
         // 缺少外置文件的内嵌世界书直接交给 ST 原生触发器，不覆盖用户已导入的世界书。
         if (card.data?.character_book?.entries?.length && !world_names.includes(card.data.extensions?.world)) {
@@ -1482,7 +1493,7 @@ export async function getCharacters() {
     const response = await fetch('/api/characters/all', {
         method: 'POST',
         headers: getRequestHeaders(),
-        body: JSON.stringify({}),
+        body: JSON.stringify({ shallow: true }),
     });
     if (response.ok) {
         const previousAvatar = this_chid !== undefined ? characters[this_chid]?.avatar : null;

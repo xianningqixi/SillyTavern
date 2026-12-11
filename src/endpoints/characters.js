@@ -46,6 +46,10 @@ const useDiskCache = !!getConfigValue('performance.useDiskCache', true, 'boolean
 const aibarSummaryCache = new MemoryLimitedMap('16mb');
 const aibarParsedSummaryCache = new Map();
 const AIBAR_PARSED_SUMMARY_MAX = 4096;
+const shallowCharacterCache = new Map();
+const SHALLOW_CHARACTER_CACHE_MAX = 4096;
+export const FULL_CHARACTER_LIST_MAX_CHARS = 64 * 1024 * 1024;
+const SHALLOW_CREATOR_NOTES_MAX_CHARS = 32768;
 const AIBAR_SUMMARY_CACHE_VERSION = 3;
 const AIBAR_SUMMARY_COMPAT_VERSION = 2;
 const CHARACTER_LIST_CONCURRENCY = 4;
@@ -59,6 +63,14 @@ function rememberParsedSummary(cacheKey, parsedObj) {
     aibarParsedSummaryCache.set(cacheKey, parsedObj);
 }
 
+function rememberShallowCharacter(cacheKey, shallowObj) {
+    if (shallowCharacterCache.size >= SHALLOW_CHARACTER_CACHE_MAX && !shallowCharacterCache.has(cacheKey)) {
+        const oldest = shallowCharacterCache.keys().next().value;
+        if (oldest) shallowCharacterCache.delete(oldest);
+    }
+    shallowCharacterCache.set(cacheKey, shallowObj);
+}
+
 function nextRangeBound(prefix) {
     return prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
 }
@@ -69,6 +81,11 @@ function deletePersistentSummariesForFile(imgFile) {
     for (const key of aibarParsedSummaryCache.keys()) {
         if (key.startsWith(low)) {
             aibarParsedSummaryCache.delete(key);
+        }
+    }
+    for (const key of shallowCharacterCache.keys()) {
+        if (key.startsWith(low)) {
+            shallowCharacterCache.delete(key);
         }
     }
     try {
@@ -508,6 +525,10 @@ const calculateDataSize = (data) => {
  * @returns {{shallow: true, [key: string]: any}} Shallow character
  */
 const toShallow = (character) => {
+    const rawCreatorNotes = _.get(character, 'data.creator_notes', '');
+    const boundedCreatorNotes = typeof rawCreatorNotes === 'string' && rawCreatorNotes.length > SHALLOW_CREATOR_NOTES_MAX_CHARS
+        ? rawCreatorNotes.slice(0, SHALLOW_CREATOR_NOTES_MAX_CHARS)
+        : rawCreatorNotes;
     return {
         shallow: true,
         name: character.name,
@@ -524,7 +545,7 @@ const toShallow = (character) => {
             name: _.get(character, 'data.name', ''),
             character_version: _.get(character, 'data.character_version', ''),
             creator: _.get(character, 'data.creator', ''),
-            creator_notes: _.get(character, 'data.creator_notes', ''),
+            creator_notes: boundedCreatorNotes,
             tags: _.get(character, 'data.tags', []),
             extensions: {
                 fav: _.get(character, 'data.extensions.fav', false),
@@ -580,6 +601,12 @@ const processCharacter = async (item, directories, { shallow, summary = false, f
                 return withIntro({ ...parsedCached, chat_size: chatSize, date_last_chat: dateLastChat });
             }
         }
+        if (shallow && !summary && !fingerprint) {
+            const cachedShallow = shallowCharacterCache.get(cacheKey);
+            if (cachedShallow) {
+                return { ...cachedShallow, chat_size: chatSize, date_last_chat: dateLastChat };
+            }
+        }
         // Yield before cold PNG/JSON parsing so large batch refreshes never starve the event loop.
         await new Promise(resolve => setImmediate(resolve));
         const imgData = summary
@@ -608,11 +635,13 @@ const processCharacter = async (item, directories, { shallow, summary = false, f
             }
             return withIntro(result);
         }
+        const shallowProjected = toShallow(character);
+        rememberShallowCharacter(cacheKey, shallowProjected);
         if (fingerprint) {
             character.content_hash = characterContentHash(character);
             return withIntro(character);
         }
-        return shallow ? toShallow(character) : character;
+        return shallow ? shallowProjected : character;
     } catch (err) {
         console.error(`Could not process character: ${item}`);
 
@@ -1663,8 +1692,11 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
  * @param  {import("express").Response} response The HTTP response object.
  * @return {void}
  */
-function scanCharacterList(directories, format) {
-    const flightKey = `${directories.characters}:${format}`;
+function scanCharacterList(directories, format, options = {}) {
+    const maxFullChars = Number.isFinite(options.maxFullChars) ? options.maxFullChars : FULL_CHARACTER_LIST_MAX_CHARS;
+    const flightKey = format === 'full'
+        ? `${directories.characters}:${format}:${maxFullChars}`
+        : `${directories.characters}:${format}`;
     let pending = inFlightCharacterLists.get(flightKey);
     if (!pending) {
         pending = (async () => {
@@ -1672,22 +1704,41 @@ function scanCharacterList(directories, format) {
             const files = fs.readdirSync(directories.characters);
             const pngFiles = files.filter(file => file.endsWith('.png'));
             const isSummary = format === 'aibar-summary';
+            const forceShallow = format === 'shallow';
             const persistentMap = isSummary ? loadPersistentSummariesForDirectory(directories.characters) : null;
             const pendingWrites = isSummary ? [] : null;
+            let accumulatedFullChars = 0;
+            let degradedToShallow = false;
             const processed = await mapWithConcurrency(
                 pngFiles,
                 CHARACTER_LIST_CONCURRENCY,
-                file => processCharacter(file, directories, {
-                    shallow: useShallowCharacters,
-                    summary: isSummary,
-                    persistentMap,
-                    pendingWrites,
-                }),
+                async (file) => {
+                    const useShallowNow = forceShallow || degradedToShallow;
+                    const card = await processCharacter(file, directories, {
+                        shallow: useShallowNow,
+                        summary: isSummary,
+                        persistentMap,
+                        pendingWrites,
+                    });
+                    if (!isSummary && !useShallowNow && card?.name) {
+                        const estimatedChars = (card.json_data?.length || 0) * 2 + (card.data_size || 0) + 512;
+                        accumulatedFullChars += estimatedChars;
+                        if (accumulatedFullChars > maxFullChars) {
+                            degradedToShallow = true;
+                            return toShallow(card);
+                        }
+                    }
+                    return card;
+                },
             );
             if (pendingWrites?.length) {
                 writePersistentSummariesBatch(pendingWrites);
             }
-            return processed.filter(c => c.name);
+            const valid = processed.filter(c => c.name);
+            if (degradedToShallow) {
+                return valid.map(c => (c.shallow ? c : toShallow(c)));
+            }
+            return valid;
         })().finally(() => {
             if (inFlightCharacterLists.get(flightKey) === pending) {
                 inFlightCharacterLists.delete(flightKey);
@@ -1708,6 +1759,7 @@ serverEvents.on(EVENT_NAMES.SERVER_STARTED, () => {
             for (const handle of handles) {
                 const directories = getUserDirectories(handle);
                 const list = await scanCharacterList(directories, 'aibar-summary').catch(() => []);
+                await scanCharacterList(directories, 'shallow').catch(() => []);
                 // Gently pre-warm missing 512x512 WebP covers inside the background worker_threads pool
                 // one at a time so subsequent scrolling streams static files from disk in <2ms.
                 for (const item of list) {
@@ -1728,9 +1780,30 @@ serverEvents.on(EVENT_NAMES.SERVER_STARTED, () => {
 
 router.post('/all', async function (request, response) {
     try {
-        const format = request.body?.format === 'aibar-summary' ? 'aibar-summary' : 'full';
-        const data = await scanCharacterList(request.user.directories, format);
-        return response.send(data);
+        const requestedFormat = request.body?.format;
+        let format = 'full';
+        if (requestedFormat === 'aibar-summary') {
+            format = 'aibar-summary';
+        } else if (
+            requestedFormat === 'shallow'
+            || request.body?.shallow === true
+            || (useShallowCharacters && request.body?.shallow !== false)
+        ) {
+            format = 'shallow';
+        }
+        const maxFullChars = Number.isFinite(request.aibarMaxFullListChars)
+            ? request.aibarMaxFullListChars
+            : FULL_CHARACTER_LIST_MAX_CHARS;
+        const data = await scanCharacterList(request.user.directories, format, { maxFullChars });
+        try {
+            return response.send(data);
+        } catch (sendErr) {
+            if (sendErr instanceof RangeError && format === 'full') {
+                const fallback = await scanCharacterList(request.user.directories, 'shallow');
+                return response.send(fallback);
+            }
+            throw sendErr;
+        }
     } catch (err) {
         console.error(err);
         const isRangeError = err instanceof RangeError;
