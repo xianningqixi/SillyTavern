@@ -929,6 +929,12 @@ async function firstLoadInit() {
     addDOMPurifyHooks();
     reloadMarkdownProcessor();
     applyBrowserFixes();
+    if (window.location.pathname.startsWith('/st-compat') && !hasValidAibarCompatibilityApproval()) {
+        await applyAibarCompatibilityHandoff();
+        await initLoaderHandle.hide();
+        await fixViewport();
+        return;
+    }
     await getClientVersion();
     await initSecrets();
     await readSecretState();
@@ -953,8 +959,40 @@ async function firstLoadInit() {
     initTags();
     initBookmarks();
     await getUserAvatars(true, user_avatar);
-    await getCharacters();
-    await applyAibarCompatibilityHandoff();
+    if (window.location.pathname.startsWith('/st-compat')) {
+        const pendingApproval = getAibarCompatibilityApproval();
+        if (!pendingApproval) {
+            await applyAibarCompatibilityHandoff();
+            await initLoaderHandle.hide();
+            await fixViewport();
+            return;
+        }
+        const singleResp = await fetch('/api/characters/get', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ avatar_url: pendingApproval.avatar }),
+        });
+        if (singleResp.ok) {
+            const sanitizedCard = await singleResp.json();
+            sanitizedCard.name = DOMPurify.sanitize(sanitizedCard.name);
+            if (!sanitizedCard.chat) {
+                sanitizedCard.chat = `${sanitizedCard.name} - ${humanizedDateTime()}`;
+            }
+            sanitizedCard.chat = String(sanitizedCard.chat);
+            characters.splice(0, characters.length, sanitizedCard);
+        } else {
+            characters.splice(0, characters.length);
+        }
+        await applyAibarCompatibilityHandoff();
+        if (document.getElementById('aibar-compat-banner')?.dataset.state === 'blocked') {
+            await initLoaderHandle.hide();
+            await fixViewport();
+            return;
+        }
+    } else {
+        await getCharacters();
+        await applyAibarCompatibilityHandoff();
+    }
     await getBackgrounds();
     await initTokenizers();
     initBackgrounds();

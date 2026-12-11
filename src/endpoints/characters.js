@@ -20,11 +20,11 @@ import { TavernCardValidator } from '../validator/TavernCardValidator.js';
 import { parse, read, write } from '../character-card-parser.js';
 import { readWorldInfoFile } from './worldinfo.js';
 import { generateThumbnail, invalidateThumbnail } from './thumbnails.js';
-import { ensureCharacterCover } from '../aibar-character-covers.js';
+import { ensureCharacterCover, hasCachedCharacterCover, invalidateCharacterCovers } from '../aibar-character-covers.js';
 import { isAnimatedApng } from './image-metadata.js';
-import { readPixelOnlyPngFromFile } from '../aibar-png-chunks.js';
+import { PNG_SIGNATURE, readPixelOnlyPngFromFile } from '../aibar-png-chunks.js';
 import { importRisuSprites } from './sprites.js';
-import { getAllUserHandles, getUserDirectories } from '../users.js';
+import { getAllUserHandles, getUserDirectories, getUserDirectoriesList } from '../users.js';
 import { EVENT_NAMES, serverEvents } from '../server-events.js';
 import { getChatInfo } from './chats.js';
 import { ByafParser } from '../byaf.js';
@@ -78,6 +78,11 @@ function nextRangeBound(prefix) {
 function deletePersistentSummariesForFile(imgFile) {
     const low = JSON.stringify([imgFile]).slice(0, -1) + ',';
     const high = nextRangeBound(low);
+    for (const key of [...aibarSummaryCache.keys()]) {
+        if (key.startsWith(low)) {
+            aibarSummaryCache.delete(key);
+        }
+    }
     for (const key of aibarParsedSummaryCache.keys()) {
         if (key.startsWith(low)) {
             aibarParsedSummaryCache.delete(key);
@@ -95,6 +100,21 @@ function deletePersistentSummariesForFile(imgFile) {
     } catch {
         // Best-effort cache cleanup
     }
+}
+
+/**
+ * Evicts all in-memory and SQLite character caches for a given character `.png` path.
+ * @param {string} imgFile Absolute path to the character PNG file
+ */
+export function evictCharacterCachesForFile(imgFile) {
+    if (!imgFile || typeof imgFile !== 'string') return;
+    const prefix = `${imgFile}-`;
+    for (const key of [...memoryCache.keys()]) {
+        if (key === imgFile || key.startsWith(prefix)) {
+            memoryCache.delete(key);
+        }
+    }
+    deletePersistentSummariesForFile(imgFile);
 }
 
 function loadPersistentSummariesForDirectory(charactersDir) {
@@ -209,9 +229,8 @@ class DiskCache {
                 return;
             }
 
-            const directories = [...this.syncQueue].map(entry => getUserDirectories(entry));
             this.syncQueue.clear();
-
+            const directories = await getUserDirectoriesList();
             await this.verify(directories);
         } catch (error) {
             console.error('Error while synchronizing cache entries:', error);
@@ -237,12 +256,13 @@ class DiskCache {
         });
         await this.#instance.init();
         this.#syncInterval = setInterval(this.#syncCacheEntries.bind(this), DiskCache.SYNC_INTERVAL);
+        this.#syncInterval.unref?.();
         return this.#instance;
     }
 
     /**
      * Verifies disk cache size and prunes it if necessary.
-     * @param {import('../users.js').UserDirectoryList[]} directoriesList List of user directories
+     * @param {import('../users.js').UserDirectoryList[]} [directoriesList] List of user directories
      * @returns {Promise<void>}
      */
     async verify(directoriesList) {
@@ -252,8 +272,10 @@ class DiskCache {
             }
 
             const cache = await this.instance();
+            const dirs = Array.isArray(directoriesList) ? directoriesList : await getUserDirectoriesList();
             const validKeys = new Set();
-            for (const dir of directoriesList) {
+            for (const dir of dirs) {
+                if (!dir?.characters || !fs.existsSync(dir.characters)) continue;
                 const files = fs.readdirSync(dir.characters, { withFileTypes: true });
                 for (const file of files.filter(f => f.isFile() && path.extname(f.name) === '.png')) {
                     const filePath = path.join(dir.characters, file.name);
@@ -261,9 +283,11 @@ class DiskCache {
                     validKeys.add(path.parse(cache.getDatumPath(cacheKey)).base);
                 }
             }
-            for (const key of this.hashedKeys) {
-                if (!validKeys.has(key)) {
-                    await cache.removeItem(key);
+            if (!fs.existsSync(this.cachePath)) return;
+            const entries = await fs.promises.readdir(this.cachePath);
+            for (const key of entries) {
+                if (/^[a-f0-9]{64}$/.test(key) && !validKeys.has(key)) {
+                    await fs.promises.unlink(path.join(this.cachePath, key)).catch(() => {});
                 }
             }
         } catch (error) {
@@ -342,17 +366,11 @@ export async function readCharacterData(inputFile, inputFormat = 'png') {
 export async function writeCharacterData(inputFile, data, outputFile, request, crop = undefined) {
     try {
         // Reset the cache
-        for (const key of memoryCache.keys()) {
-            if (Buffer.isBuffer(inputFile)) {
-                break;
+        if (!Buffer.isBuffer(inputFile)) {
+            evictCharacterCachesForFile(inputFile);
+            if (useDiskCache && request.user?.profile?.handle) {
+                diskCache.syncQueue.add(request.user.profile.handle);
             }
-            if (key.startsWith(inputFile)) {
-                memoryCache.delete(key);
-                break;
-            }
-        }
-        if (useDiskCache && !Buffer.isBuffer(inputFile)) {
-            diskCache.syncQueue.add(request.user.profile.handle);
         }
         /**
          * Read the image, resize, and save it as a PNG into the buffer.
@@ -378,8 +396,11 @@ export async function writeCharacterData(inputFile, data, outputFile, request, c
         const outputImage = write(inputImage, data);
         const outputImagePath = path.join(request.user.directories.characters, `${outputFile}.png`);
 
-        deletePersistentSummariesForFile(outputImagePath);
         writeFileAtomicSync(outputImagePath, outputImage);
+        evictCharacterCachesForFile(outputImagePath);
+        if (useDiskCache && request.user?.profile?.handle) {
+            diskCache.syncQueue.add(request.user.profile.handle);
+        }
         return true;
     } catch (err) {
         console.error(err);
@@ -448,6 +469,9 @@ async function parseImageBuffer(buffer, crop) {
 async function tryReadImage(imgPath, crop) {
     try {
         const stripped = await readPixelOnlyPngFromFile(imgPath);
+        if (!crop && stripped.length >= 8 && stripped.subarray(0, 8).equals(PNG_SIGNATURE)) {
+            return stripped;
+        }
         if (isAnimatedApng(stripped)) {
             return fs.readFileSync(imgPath);
         }
@@ -469,21 +493,34 @@ async function tryReadImage(imgPath, crop) {
 const chatSizeCache = new Map();
 const CHAT_SIZE_CACHE_MAX = 2048;
 
+/**
+ * Invalidates the cached chat size/timestamp entry for a character chat directory.
+ * @param {string} charChatDir Character chat directory path
+ */
+export function invalidateChatSizeCache(charChatDir) {
+    if (!charChatDir || typeof charChatDir !== 'string') return;
+    chatSizeCache.delete(path.resolve(charChatDir));
+    chatSizeCache.delete(charChatDir);
+}
+
 const calculateChatSize = (charDir) => {
+    const cacheKey = path.resolve(charDir);
     let dirStat;
     try {
         dirStat = fs.statSync(charDir);
     } catch {
-        chatSizeCache.delete(charDir);
+        chatSizeCache.delete(cacheKey);
         return { chatSize: 0, dateLastChat: 0 };
     }
     if (!dirStat.isDirectory()) {
         return { chatSize: 0, dateLastChat: 0 };
     }
 
-    const cached = chatSizeCache.get(charDir);
-    if (cached && cached.empty && cached.dirMtimeMs === dirStat.mtimeMs) {
-        return { chatSize: 0, dateLastChat: 0 };
+    const cached = chatSizeCache.get(cacheKey);
+    if (cached && cached.dirMtimeMs === dirStat.mtimeMs) {
+        return cached.empty
+            ? { chatSize: 0, dateLastChat: 0 }
+            : { chatSize: cached.chatSize, dateLastChat: cached.dateLastChat };
     }
 
     let chatSize = 0;
@@ -502,15 +539,13 @@ const calculateChatSize = (charDir) => {
         }
     }
 
-    if (isEmpty) {
-        if (chatSizeCache.size >= CHAT_SIZE_CACHE_MAX) {
-            const oldestKey = chatSizeCache.keys().next().value;
-            if (oldestKey) chatSizeCache.delete(oldestKey);
-        }
-        chatSizeCache.set(charDir, { dirMtimeMs: dirStat.mtimeMs, empty: true });
-    } else {
-        chatSizeCache.delete(charDir);
+    if (chatSizeCache.size >= CHAT_SIZE_CACHE_MAX && !chatSizeCache.has(cacheKey)) {
+        const oldestKey = chatSizeCache.keys().next().value;
+        if (oldestKey) chatSizeCache.delete(oldestKey);
     }
+    chatSizeCache.set(cacheKey, isEmpty
+        ? { dirMtimeMs: dirStat.mtimeMs, empty: true, chatSize: 0, dateLastChat: 0 }
+        : { dirMtimeMs: dirStat.mtimeMs, empty: false, chatSize, dateLastChat });
     return { chatSize, dateLastChat };
 };
 
@@ -666,7 +701,7 @@ const processCharacter = async (item, directories, { shallow, summary = false, f
  * @param {boolean} hoistDate Will set the chat and create_date fields to the current date if they are missing
  * @returns {object} Character object in Spec V2 format
  */
-function getCharaCardV2(jsonObject, directories, hoistDate = true) {
+export function getCharaCardV2(jsonObject, directories, hoistDate = true) {
     if (jsonObject.spec === undefined) {
         jsonObject = convertToV2(jsonObject, directories);
 
@@ -1308,13 +1343,15 @@ router.post('/rename', validateAvatarUrlMiddleware, async function (request, res
         if (fs.existsSync(oldChatsPath) && !fs.existsSync(newChatsPath)) {
             fs.cpSync(oldChatsPath, newChatsPath, { recursive: true });
             fs.rmSync(oldChatsPath, { recursive: true, force: true });
+            invalidateChatSizeCache(oldChatsPath);
+            invalidateChatSizeCache(newChatsPath);
         }
 
         // Remove the old character file and clean caches/thumbnails
         fs.unlinkSync(oldAvatarPath);
         invalidateThumbnail(request.user.directories, 'avatar', request.body.avatar_url);
-        memoryCache.delete(oldAvatarPath);
-        deletePersistentSummariesForFile(oldAvatarPath);
+        invalidateCharacterCovers(request.user.directories, request.body.avatar_url);
+        evictCharacterCachesForFile(oldAvatarPath);
 
         // Return new avatar name to ST
         return response.send({ avatar: newAvatarName });
@@ -1657,8 +1694,8 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
 
     fs.unlinkSync(avatarPath);
     invalidateThumbnail(request.user.directories, 'avatar', request.body.avatar_url);
-    memoryCache.delete(avatarPath);
-    deletePersistentSummariesForFile(avatarPath);
+    invalidateCharacterCovers(request.user.directories, request.body.avatar_url);
+    evictCharacterCachesForFile(avatarPath);
     let dir_name = (request.body.avatar_url.replace('.png', ''));
 
     if (!dir_name.length) {
@@ -1668,7 +1705,9 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
 
     if (request.body.delete_chats == true) {
         try {
-            await fs.promises.rm(path.join(request.user.directories.chats, sanitize(dir_name)), { recursive: true, force: true });
+            const targetChatDir = path.join(request.user.directories.chats, sanitize(dir_name));
+            await fs.promises.rm(targetChatDir, { recursive: true, force: true });
+            invalidateChatSizeCache(targetChatDir);
         } catch (err) {
             console.error(err);
             return response.sendStatus(500);
@@ -1692,7 +1731,7 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
  * @param  {import("express").Response} response The HTTP response object.
  * @return {void}
  */
-function scanCharacterList(directories, format, options = {}) {
+export function scanCharacterList(directories, format, options = {}) {
     const maxFullChars = Number.isFinite(options.maxFullChars) ? options.maxFullChars : FULL_CHARACTER_LIST_MAX_CHARS;
     const flightKey = format === 'full'
         ? `${directories.characters}:${format}:${maxFullChars}`
@@ -1755,15 +1794,16 @@ serverEvents.on(EVENT_NAMES.SERVER_STARTED, () => {
     startupWarmupScheduled = true;
     const timer = setTimeout(async () => {
         try {
+            const allDirectories = await getUserDirectoriesList();
+            await diskCache.verify(allDirectories);
             const handles = await getAllUserHandles();
             for (const handle of handles) {
                 const directories = getUserDirectories(handle);
                 const list = await scanCharacterList(directories, 'aibar-summary').catch(() => []);
-                await scanCharacterList(directories, 'shallow').catch(() => []);
                 // Gently pre-warm missing 512x512 WebP covers inside the background worker_threads pool
                 // one at a time so subsequent scrolling streams static files from disk in <2ms.
                 for (const item of list) {
-                    if (!item?.avatar) continue;
+                    if (!item?.avatar || hasCachedCharacterCover(directories, item.avatar)) continue;
                     await ensureCharacterCover(directories, item.avatar).catch(() => {});
                     await new Promise((resolve) => {
                         const t = setTimeout(resolve, 15);
@@ -1855,14 +1895,16 @@ router.post('/chats', validateAvatarUrlMiddleware, async function (request, resp
             return response.send(jsonFiles.map(file => ({ file_name: file, file_id: path.parse(file).name })));
         }
 
-        const jsonFilesPromise = jsonFiles.map((file) => {
-            const withMetadata = !!request.body.metadata;
-            const pathToFile = path.join(request.user.directories.chats, characterDirectory, file);
-            return getChatInfo(pathToFile, {}, withMetadata);
+        const withMetadata = !!request.body.metadata;
+        const chatData = await mapWithConcurrency(jsonFiles, 16, async (file) => {
+            try {
+                const pathToFile = path.join(request.user.directories.chats, characterDirectory, file);
+                return await getChatInfo(pathToFile, {}, withMetadata);
+            } catch {
+                return {};
+            }
         });
-
-        const chatData = (await Promise.allSettled(jsonFilesPromise)).filter(x => x.status === 'fulfilled').map(x => x.value);
-        const validFiles = chatData.filter(i => i.file_name);
+        const validFiles = chatData.filter(i => i && i.file_name);
 
         return response.send(validFiles);
     } catch (error) {
@@ -1935,6 +1977,60 @@ export async function importCharacterBuffer(buffer, format, request) {
     }
 }
 
+function prepareImportedCardForHash(rawText, directories) {
+    const jsonData = JSON.parse(rawText);
+    if (!jsonData || typeof jsonData !== 'object') return null;
+
+    if (jsonData.spec !== undefined) {
+        const cloned = _.cloneDeep(jsonData);
+        unsetPrivateFields(cloned);
+        if (cloned.data?.name) {
+            cloned.data.name = sanitize(cloned.data.name);
+        }
+        cloned.name = sanitize(cloned.data?.name || cloned.name);
+        return readFromV2(cloned);
+    }
+    if (jsonData.name !== undefined) {
+        const cleanName = sanitize(jsonData.name);
+        const notes = jsonData.creator_notes ? String(jsonData.creator_notes).replace('Creator\'s notes go here.', '') : undefined;
+        return convertToV2({
+            name: cleanName,
+            description: jsonData.description ?? '',
+            creatorcomment: jsonData.creatorcomment ?? notes ?? '',
+            personality: jsonData.personality ?? '',
+            first_mes: jsonData.first_mes ?? '',
+            avatar: 'none',
+            chat: `${cleanName} - ${humanizedDateTime()}`,
+            mes_example: jsonData.mes_example ?? '',
+            scenario: jsonData.scenario ?? '',
+            create_date: new Date().toISOString(),
+            talkativeness: jsonData.talkativeness ?? 0.5,
+            creator: jsonData.creator ?? '',
+            tags: jsonData.tags ?? '',
+        }, directories);
+    }
+    if (jsonData.char_name !== undefined) {
+        const cleanName = sanitize(jsonData.char_name);
+        const notes = jsonData.creator_notes ? String(jsonData.creator_notes).replace('Creator\'s notes go here.', '') : undefined;
+        return convertToV2({
+            name: cleanName,
+            description: jsonData.char_persona ?? '',
+            creatorcomment: jsonData.creatorcomment ?? notes ?? '',
+            personality: '',
+            first_mes: jsonData.char_greeting ?? '',
+            avatar: 'none',
+            chat: `${cleanName} - ${humanizedDateTime()}`,
+            mes_example: jsonData.example_dialogue ?? '',
+            scenario: jsonData.world_scenario ?? '',
+            create_date: new Date().toISOString(),
+            talkativeness: jsonData.talkativeness ?? 0.5,
+            creator: jsonData.creator ?? '',
+            tags: jsonData.tags ?? '',
+        }, directories);
+    }
+    return null;
+}
+
 router.post('/import', async function (request, response) {
     if (!request.body || !request.file) return response.sendStatus(400);
 
@@ -1947,6 +2043,37 @@ router.post('/import', async function (request, response) {
 
         if (!importFunction) {
             throw new Error(`Unsupported format: ${format}`);
+        }
+
+        if (
+            request.body?.dedupe_by_hash === 'true'
+            && !preservedFileName
+            && (format === 'png' || format === 'json')
+        ) {
+            let incomingHash;
+            try {
+                const rawText = format === 'png'
+                    ? await parse(uploadPath, 'png')
+                    : fs.readFileSync(uploadPath, 'utf8');
+                const normalized = rawText ? prepareImportedCardForHash(rawText, request.user.directories) : null;
+                incomingHash = normalized ? characterContentHash(normalized) : undefined;
+            } catch {
+                incomingHash = undefined;
+            }
+            if (incomingHash) {
+                const summaries = await scanCharacterList(request.user.directories, 'aibar-summary');
+                const existing = summaries.find(item => (
+                    item?.content_hash === incomingHash
+                    && typeof item?.avatar === 'string'
+                    && item.avatar.endsWith('.png')
+                    && fs.existsSync(path.join(request.user.directories.characters, item.avatar))
+                ));
+                if (existing) {
+                    if (fs.existsSync(uploadPath)) fs.unlinkSync(uploadPath);
+                    await ensureAvatarThumbnail(request.user.directories, existing.avatar);
+                    return response.send({ file_name: path.parse(existing.avatar).name, reused: true });
+                }
+            }
         }
 
         const fileName = await importFunction(uploadPath, { request, response }, preservedFileName);

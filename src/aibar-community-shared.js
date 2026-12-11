@@ -5,7 +5,7 @@ import path from 'node:path';
 import sanitize from 'sanitize-filename';
 import { sync as writeFileSyncAtomic } from 'write-file-atomic';
 
-import { getCommunityDb, getCommunityRoot } from './aibar-community-db.js';
+import { buildWorkVersionPreviewJson, getCommunityDb, getCommunityRoot } from './aibar-community-db.js';
 import { ensureCommunityCoverPreview } from './aibar-community-previews.js';
 import { readSettingsFile } from './aibar-settings.js';
 import { readCharacterData } from './endpoints/characters.js';
@@ -13,6 +13,8 @@ import { triggerAutoSave } from './endpoints/settings.js';
 
 const MAX_TAGS = 8;
 const MAX_MOD_SNAPSHOT_BYTES = 64 * 1024;
+const MAX_CUSTOM_SIMPLE_UI_MODS = 300;
+const AIBAR_SETTINGS_MAX_BYTES = 10 * 1024 * 1024;
 const MOD_POSITIONS = new Set(['system_prepend', 'system_append', 'user_suffix']);
 
 export function nowIso() {
@@ -123,6 +125,11 @@ export function installMods(request, sourceMods, { skipInvalid = false, reuseAny
             continue;
         }
 
+        const customModCount = existing.filter(mod => !mod?.builtin).length;
+        if (customModCount >= MAX_CUSTOM_SIMPLE_UI_MODS) {
+            throw new CommunityPublishError('提示词 MOD 数量已达上限，请先在提示词管理页清理闲置 MOD', 400);
+        }
+
         let importedId = sourceMod.id;
         while (existing.some(mod => mod.id === importedId)) {
             importedId = `${sourceMod.id}-${crypto.randomUUID().slice(0, 8)}`;
@@ -136,8 +143,12 @@ export function installMods(request, sourceMods, { skipInvalid = false, reuseAny
 
     if (changed) {
         settings.aibar.simple_ui_mods = existing;
+        const serialized = JSON.stringify(settings, null, 4);
+        if (Buffer.byteLength(serialized, 'utf8') > AIBAR_SETTINGS_MAX_BYTES) {
+            throw new CommunityPublishError('提示词 MOD 数量已达上限，请先在提示词管理页清理闲置 MOD', 400);
+        }
         journal?.captureFile(settingsPath);
-        writeFileSyncAtomic(settingsPath, JSON.stringify(settings, null, 4), 'utf8');
+        writeFileSyncAtomic(settingsPath, serialized, 'utf8');
         if (request.user?.profile?.handle && request.user?.directories?.backups && fs.existsSync(request.user.directories.backups)) {
             triggerAutoSave(request.user.profile.handle);
         }
@@ -510,6 +521,7 @@ export async function publishCommunitySource(request, input, options = {}) {
         const relativeAsset = path.relative(root, assetPath);
         const relativeCover = path.relative(root, coverPath);
         const externalKeys = externalVersionKeys(request.user.profile.handle, options.externalSource);
+        const previewJson = buildWorkVersionPreviewJson(sourceType, snapshot);
         db.transaction(() => {
             if (existing) {
                 db.prepare(`
@@ -536,8 +548,8 @@ export async function publishCommunitySource(request, input, options = {}) {
             db.prepare(`
                 INSERT INTO work_versions (
                     id, work_id, version_number, version_note, title, summary,
-                    payload_json, asset_path, cover_path, external_sha256, external_thread_key, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    payload_json, preview_json, asset_path, cover_path, external_sha256, external_thread_key, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `).run(
                 versionId,
                 workId,
@@ -546,6 +558,7 @@ export async function publishCommunitySource(request, input, options = {}) {
                 title,
                 summary,
                 JSON.stringify(snapshot),
+                previewJson,
                 relativeAsset,
                 relativeCover,
                 externalKeys.externalSha256,

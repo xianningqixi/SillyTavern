@@ -1,4 +1,7 @@
-import { crc32 } from 'crc';
+import zlib from 'node:zlib';
+import { crc32 as fallbackCrc32 } from 'crc';
+
+const computeCrc32 = typeof zlib.crc32 === 'function' ? zlib.crc32 : fallbackCrc32;
 
 /**
  * Encodes PNG chunks into a PNG file format buffer.
@@ -33,12 +36,12 @@ export default function encode(chunks) {
     for (let i = 0; i < chunks.length; i++) {
         const { name, data } = chunks[i];
         const size = data.length;
-        const nameChars = [
+        const nameBytes = new Uint8Array([
             name.charCodeAt(0),
             name.charCodeAt(1),
             name.charCodeAt(2),
             name.charCodeAt(3),
-        ];
+        ]);
 
         uint32[0] = size;
         output[idx++] = uint8[3];
@@ -46,16 +49,16 @@ export default function encode(chunks) {
         output[idx++] = uint8[1];
         output[idx++] = uint8[0];
 
-        output[idx++] = nameChars[0];
-        output[idx++] = nameChars[1];
-        output[idx++] = nameChars[2];
-        output[idx++] = nameChars[3];
+        output[idx++] = nameBytes[0];
+        output[idx++] = nameBytes[1];
+        output[idx++] = nameBytes[2];
+        output[idx++] = nameBytes[3];
 
-        for (let j = 0; j < size;) {
-            output[idx++] = data[j++];
-        }
+        output.set(data, idx);
+        idx += size;
 
-        const crc = crc32(data, crc32(new Uint8Array(nameChars)));
+        const nameCrc = computeCrc32(nameBytes);
+        const crc = size > 0 ? computeCrc32(data, nameCrc) : nameCrc;
 
         int32[0] = crc;
         output[idx++] = uint8[3];

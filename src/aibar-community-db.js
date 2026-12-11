@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS work_versions (
     title TEXT NOT NULL,
     summary TEXT NOT NULL DEFAULT '',
     payload_json TEXT NOT NULL,
+    preview_json TEXT,
     asset_path TEXT NOT NULL,
     cover_path TEXT NOT NULL,
     external_sha256 TEXT,
@@ -449,6 +450,134 @@ function migrateWorkVersionExternalKeys(db) {
     })();
 }
 
+const MAX_WORK_PREVIEW_JSON_BYTES = 4096;
+
+/**
+ * Builds a bounded (<= 4 KB) preview JSON string for a community work version
+ * so detail views never need to read multi-megabyte `payload_json` blobs.
+ * @param {string} workType 'character' | 'story' | 'mod'
+ * @param {object|null} snapshot Parsed snapshot payload
+ * @returns {string|null}
+ */
+export function buildWorkVersionPreviewJson(workType, snapshot) {
+    if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return null;
+    const effectiveType = workType || snapshot.sourceType || '';
+
+    if (effectiveType === 'mod') {
+        const rawMod = snapshot.mod;
+        if (!rawMod || typeof rawMod !== 'object' || Array.isArray(rawMod)) return null;
+        const name = String(rawMod.name || '').trim().slice(0, 120) || '未命名提示词';
+        const rawDescription = String(rawMod.description || '').trim().slice(0, 1200);
+        const rawContent = String(rawMod.content || '');
+        const position = String(rawMod.position || '');
+        if (!rawContent.trim()) return null;
+
+        let contentLimit = rawContent.length;
+        let descLimit = rawDescription.length;
+        let serialized = JSON.stringify({
+            mod: {
+                name,
+                description: rawDescription.slice(0, descLimit),
+                content: rawContent.slice(0, contentLimit),
+                position,
+            },
+        });
+        while (Buffer.byteLength(serialized, 'utf8') > MAX_WORK_PREVIEW_JSON_BYTES && (contentLimit > 0 || descLimit > 0)) {
+            if (contentLimit > 200) {
+                contentLimit = Math.floor(contentLimit * 0.75);
+            } else if (descLimit > 100) {
+                descLimit = Math.floor(descLimit * 0.75);
+            } else {
+                contentLimit = Math.max(0, contentLimit - 32);
+                descLimit = Math.max(0, descLimit - 32);
+            }
+            serialized = JSON.stringify({
+                mod: {
+                    name,
+                    description: rawDescription.slice(0, descLimit),
+                    content: rawContent.slice(0, contentLimit),
+                    position,
+                },
+            });
+        }
+        return serialized;
+    }
+
+    const charData = snapshot.character?.data || snapshot.character || {};
+    const storyData = snapshot.story || {};
+    const characterName = String(charData.name || '').trim().slice(0, 120);
+    const rawOpening = String(storyData.openingAssistantMessage || charData.first_mes || '').trim();
+    const rawScenario = String(storyData.scenario || charData.scenario || '').trim();
+    const rawDescription = String(charData.creator_notes || charData.description || '').trim();
+    const altList = Array.isArray(charData.alternate_greetings) ? charData.alternate_greetings.filter(Boolean) : [];
+
+    let openingLimit = 800;
+    let scenarioLimit = 600;
+    let descLimit = 600;
+    let serialized = JSON.stringify({
+        characterName,
+        openingGreeting: rawOpening.slice(0, openingLimit),
+        scenario: rawScenario.slice(0, scenarioLimit),
+        description: rawDescription.slice(0, descLimit),
+        alternateGreetingCount: altList.length,
+    });
+    while (
+        Buffer.byteLength(serialized, 'utf8') > MAX_WORK_PREVIEW_JSON_BYTES
+        && (openingLimit > 0 || scenarioLimit > 0 || descLimit > 0)
+    ) {
+        openingLimit = openingLimit > 32 ? Math.floor(openingLimit * 0.75) : Math.max(0, openingLimit - 16);
+        scenarioLimit = scenarioLimit > 32 ? Math.floor(scenarioLimit * 0.75) : Math.max(0, scenarioLimit - 16);
+        descLimit = descLimit > 32 ? Math.floor(descLimit * 0.75) : Math.max(0, descLimit - 16);
+        serialized = JSON.stringify({
+            characterName,
+            openingGreeting: rawOpening.slice(0, openingLimit),
+            scenario: rawScenario.slice(0, scenarioLimit),
+            description: rawDescription.slice(0, descLimit),
+            alternateGreetingCount: altList.length,
+        });
+    }
+    return serialized;
+}
+
+/**
+ * Adds bounded `preview_json` (<= 4 KB) to `work_versions` and backfills
+ * existing rows one version at a time so multi-MB `payload_json` blobs are
+ * never read on `/api/aibar/works/get`.
+ * @param {import('better-sqlite3').Database} db Community database
+ */
+function migrateWorkVersionPreviewJson(db) {
+    const columns = new Set(db.prepare('PRAGMA table_info(work_versions)').all().map(column => column.name));
+    if (!columns.has('preview_json')) {
+        db.exec('ALTER TABLE work_versions ADD COLUMN preview_json TEXT');
+    }
+    const pending = db.prepare(`
+        SELECT v.id, w.type AS work_type
+        FROM work_versions v
+        LEFT JOIN works w ON w.id = v.work_id
+        WHERE v.preview_json IS NULL
+    `).all();
+    if (!pending.length) return;
+
+    const readPayload = db.prepare('SELECT payload_json FROM work_versions WHERE id = ?');
+    const writePreview = db.prepare('UPDATE work_versions SET preview_json = ? WHERE id = ?');
+    db.transaction(() => {
+        for (const item of pending) {
+            const row = readPayload.get(item.id);
+            if (!row?.payload_json) continue;
+            let snapshot = null;
+            try {
+                snapshot = JSON.parse(row.payload_json);
+            } catch {
+                snapshot = null;
+            }
+            const previewJson = buildWorkVersionPreviewJson(item.work_type, snapshot);
+            if (previewJson) {
+                writePreview.run(previewJson, item.id);
+            }
+        }
+    })();
+}
+
 /**
  * 有序迁移列表，游标记录在 PRAGMA user_version 里。
  *
@@ -462,6 +591,7 @@ const MIGRATIONS = [
     { version: 2, run: migrateRegistrationInviteConstraint },
     { version: 3, run: migrateRegistrationHandleConstraint },
     { version: 4, run: migrateWorkVersionExternalKeys },
+    { version: 5, run: migrateWorkVersionPreviewJson },
 ];
 
 function runMigrations(db) {

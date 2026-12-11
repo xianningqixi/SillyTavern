@@ -1,21 +1,37 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import crypto, { randomUUID } from 'node:crypto';
 
 import express from 'express';
 import fetch from 'node-fetch';
 import sanitize from 'sanitize-filename';
 import { sync as writeFileSyncAtomic } from 'write-file-atomic';
+import { invalidateCharacterCovers } from '../aibar-character-covers.js';
+import { getCommunityDb } from '../aibar-community-db.js';
 import { readSettingsFile } from '../aibar-settings.js';
 
 import { publicError, publicErrorStatus } from '../aibar-errors.js';
 import { createUserRateLimiter } from '../aibar-rate-limit.js';
 import { SETTINGS_FILE } from '../constants.js';
 import { requireAdminMiddleware } from '../users.js';
+import {
+    compareDuplicateCardPriority,
+    isValidCharacterAvatarName,
+    router as aibarLibraryRouter,
+} from './aibar-library.js';
+import {
+    diskCache,
+    evictCharacterCachesForFile,
+    invalidateChatSizeCache,
+    scanCharacterList,
+} from './characters.js';
+import { getChatInfo } from './chats.js';
 import { triggerAutoSave } from './settings.js';
+import { invalidateThumbnail } from './thumbnails.js';
 import { withUserLock } from '../aibar-user-locks.js';
 
 export const router = express.Router();
+router.use(aibarLibraryRouter);
 
 const DISCORD_ATTACHMENT_HOSTS = new Set(['cdn.discordapp.com', 'media.discordapp.net']);
 const DISCORD_ATTACHMENT_PATH = /^\/attachments\/\d{17,20}\/\d{17,20}\/[^/]+\.(?:png|json|ya?ml|charx|byaf)$/i;
@@ -30,8 +46,8 @@ const STORY_MESSAGE_MAX_LENGTH = 50_000;
 const STORY_TIMESTAMP_MAX_LENGTH = 64;
 const STORY_LIST_MAX_ITEMS = 50;
 const STORY_TAG_MAX_LENGTH = 100;
-// 列表接口最多返回最近的 200 个故事，超长封面在列表中省略，避免响应体无限膨胀。
-const STORY_LIST_MAX_STORIES = 200;
+// 列表接口最多返回最近的 500 个故事（与每账号故事上限一致），超长封面在列表中省略，避免响应体无限膨胀。
+const STORY_LIST_MAX_STORIES = 500;
 const STORY_LIST_COVER_IMAGE_MAX_LENGTH = 65_536;
 export const USER_STORY_MAX_COUNT = 500;
 const USER_IMAGE_MAX_COUNT = 1000;
@@ -662,6 +678,342 @@ router.post('/settings/save', async (request, response) => {
         } catch (error) {
             console.error('AIBAR settings save failed:', error);
             return response.status(publicErrorStatus(error, 500)).json({ error: publicError(error, '设置保存失败') });
+        }
+    });
+});
+
+const CHARACTER_SESSIONS_CONCURRENCY = 16;
+
+async function mapSessionsWithConcurrency(items, concurrency, worker) {
+    const results = new Array(items.length);
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+        while (cursor < items.length) {
+            const index = cursor++;
+            results[index] = await worker(items[index], index);
+        }
+    });
+    await Promise.all(workers);
+    return results;
+}
+
+function parseChatTimestampMs(value, fallbackMs = 0) {
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (trimmed) {
+            const direct = Date.parse(trimmed);
+            if (Number.isFinite(direct)) return direct;
+            const stMatch = trimmed.match(/^(\d{4})-(\d{1,2})-(\d{1,2})\s*@\s*(\d{1,2})h\s*(\d{1,2})m\s*(\d{1,2})s(?:\s*(\d{1,3})ms)?$/i);
+            if (stMatch) {
+                return new Date(
+                    Number(stMatch[1]),
+                    Number(stMatch[2]) - 1,
+                    Number(stMatch[3]),
+                    Number(stMatch[4]),
+                    Number(stMatch[5]),
+                    Number(stMatch[6]),
+                    Number(stMatch[7] || 0),
+                ).getTime();
+            }
+            const spacedAmPm = Date.parse(trimmed.replace(/(\d)(am|pm)\b/i, '$1 $2'));
+            if (Number.isFinite(spacedAmPm)) return spacedAmPm;
+        }
+    }
+    return fallbackMs;
+}
+
+function sha256Buffer(buffer) {
+    return crypto.createHash('sha256').update(buffer).digest('hex');
+}
+
+function moveFileSync(sourcePath, destinationPath) {
+    try {
+        fs.renameSync(sourcePath, destinationPath);
+    } catch (error) {
+        if (error?.code !== 'EXDEV') throw error;
+        fs.copyFileSync(sourcePath, destinationPath);
+        fs.unlinkSync(sourcePath);
+    }
+}
+
+router.post('/characters/sessions', async (request, response) => {
+    try {
+        const avatar = String(request.body?.avatar || '').trim();
+        if (!isValidCharacterAvatarName(avatar)) {
+            return response.status(400).json({ error: '无效的角色文件名' });
+        }
+
+        const dirs = request.user.directories;
+        const charactersDir = path.resolve(dirs.characters);
+        const chatsDir = path.resolve(dirs.chats);
+        const matchedAvatars = new Set();
+
+        const avatarPath = path.resolve(charactersDir, avatar);
+        const avatarChatDir = path.resolve(chatsDir, path.parse(avatar).name);
+        if (
+            (avatarPath.startsWith(`${charactersDir}${path.sep}`) && fs.existsSync(avatarPath))
+            || (avatarChatDir.startsWith(`${chatsDir}${path.sep}`) && fs.existsSync(avatarChatDir))
+        ) {
+            matchedAvatars.add(avatar);
+        }
+
+        const rawHash = typeof request.body?.contentHash === 'string' ? request.body.contentHash.trim().toLowerCase() : '';
+        const providedHash = /^[a-f0-9]{64}$/.test(rawHash) ? rawHash : '';
+        const summaries = await scanCharacterList(dirs, 'aibar-summary');
+        const targetHash = providedHash || summaries.find(item => item?.avatar === avatar)?.content_hash || '';
+
+        if (targetHash) {
+            for (const item of summaries) {
+                if (item?.content_hash === targetHash && isValidCharacterAvatarName(item.avatar)) {
+                    matchedAvatars.add(item.avatar);
+                }
+            }
+        }
+
+        const chatTasks = [];
+        for (const matchedAvatar of matchedAvatars) {
+            const stem = path.parse(matchedAvatar).name;
+            const charChatDir = path.resolve(chatsDir, stem);
+            if (!charChatDir.startsWith(`${chatsDir}${path.sep}`) || !fs.existsSync(charChatDir)) continue;
+            let dirents;
+            try {
+                dirents = fs.readdirSync(charChatDir, { withFileTypes: true });
+            } catch {
+                continue;
+            }
+            for (const entry of dirents) {
+                if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.jsonl')) continue;
+                const filePath = path.join(charChatDir, entry.name);
+                let mtimeMs = 0;
+                try {
+                    mtimeMs = fs.statSync(filePath).mtimeMs;
+                } catch {
+                    continue;
+                }
+                chatTasks.push({
+                    avatar: matchedAvatar,
+                    fileName: entry.name,
+                    filePath,
+                    mtimeMs,
+                });
+            }
+        }
+
+        const rawInfos = await mapSessionsWithConcurrency(chatTasks, CHARACTER_SESSIONS_CONCURRENCY, async (task) => {
+            try {
+                const info = await getChatInfo(task.filePath, {}, true);
+                if (!info || !info.file_name) return null;
+                return {
+                    sortTs: parseChatTimestampMs(info.last_mes, task.mtimeMs),
+                    session: {
+                        avatar: task.avatar,
+                        file_name: info.file_name,
+                        file_id: String(info.file_name).replace(/\.jsonl$/i, ''),
+                        chat_items: Number(info.chat_items || 0),
+                        mes: String(info.mes || '').slice(0, 160),
+                        last_mes: info.last_mes,
+                        file_size: info.file_size,
+                        ...(info.chat_metadata ? { chat_metadata: info.chat_metadata } : {}),
+                    },
+                };
+            } catch {
+                return null;
+            }
+        });
+
+        const sessions = rawInfos
+            .filter(Boolean)
+            .sort((a, b) => (b.sortTs - a.sortTs) || a.session.file_name.localeCompare(b.session.file_name))
+            .map(item => item.session);
+
+        return response.json({ sessions });
+    } catch (error) {
+        console.error('AIBAR character sessions failed:', error);
+        return response.status(publicErrorStatus(error)).json({ error: publicError(error, '聊天会话列表读取失败') });
+    }
+});
+
+router.post('/characters/deduplicate', async (request, response) => {
+    const userHandle = request.user?.profile?.handle;
+    return withUserLock(userHandle, async () => {
+        try {
+            const dryRun = Boolean(request.body?.dryRun);
+            const dirs = request.user.directories;
+            const charactersDir = path.resolve(dirs.characters);
+            const chatsDir = path.resolve(dirs.chats);
+            const summaries = await scanCharacterList(dirs, 'aibar-summary');
+
+            const byHash = new Map();
+            for (const card of summaries) {
+                if (!card?.content_hash || !isValidCharacterAvatarName(card.avatar)) continue;
+                const cardPath = path.resolve(charactersDir, card.avatar);
+                if (!cardPath.startsWith(`${charactersDir}${path.sep}`) || !fs.existsSync(cardPath)) continue;
+                const list = byHash.get(card.content_hash) || [];
+                list.push(card);
+                byHash.set(card.content_hash, list);
+            }
+
+            let redundantFiles = 0;
+            let reclaimedBytes = 0;
+            let migratedChats = 0;
+            let updatedStories = 0;
+            const groups = [];
+            const dupToPrimaryMap = new Map();
+
+            for (const [contentHash, rawGroup] of byHash.entries()) {
+                if (rawGroup.length <= 1) continue;
+                const ordered = [...rawGroup].sort(compareDuplicateCardPriority);
+                const primary = ordered[0];
+                const primaryAvatar = primary.avatar;
+                const primaryStem = path.parse(primaryAvatar).name;
+                const primaryChatDir = path.resolve(chatsDir, primaryStem);
+                const duplicates = ordered.slice(1);
+
+                let groupReclaimedBytes = 0;
+                let chatCountToMigrate = 0;
+                const duplicateMeta = [];
+
+                for (const dup of duplicates) {
+                    const dupPath = path.resolve(charactersDir, dup.avatar);
+                    const dupStem = path.parse(dup.avatar).name;
+                    const dupChatDir = path.resolve(chatsDir, dupStem);
+                    let dupBytes = 0;
+                    try {
+                        dupBytes = fs.statSync(dupPath).size;
+                    } catch {
+                        dupBytes = 0;
+                    }
+                    let chatFiles = [];
+                    if (dupChatDir.startsWith(`${chatsDir}${path.sep}`) && fs.existsSync(dupChatDir)) {
+                        try {
+                            chatFiles = fs.readdirSync(dupChatDir, { withFileTypes: true })
+                                .filter(entry => entry.isFile() && entry.name.toLowerCase().endsWith('.jsonl'))
+                                .map(entry => entry.name);
+                        } catch {
+                            chatFiles = [];
+                        }
+                    }
+                    groupReclaimedBytes += dupBytes;
+                    chatCountToMigrate += chatFiles.length;
+                    redundantFiles += 1;
+                    duplicateMeta.push({ dup, dupPath, dupChatDir, chatFiles });
+                    dupToPrimaryMap.set(dup.avatar, primaryAvatar);
+                }
+
+                reclaimedBytes += groupReclaimedBytes;
+                groups.push({
+                    contentHash,
+                    name: String(primary.name || primaryStem),
+                    primaryAvatar,
+                    duplicates: duplicates.map(d => d.avatar),
+                    reclaimedBytes: groupReclaimedBytes,
+                    chatCountToMigrate,
+                });
+
+                if (!dryRun) {
+                    const db = getCommunityDb();
+                    const updateLaunchEvents = db.prepare(`
+                        UPDATE launch_events
+                        SET private_source_id = ?
+                        WHERE user_handle = ? AND private_source_id = ?
+                    `);
+
+                    for (const { dup, dupPath, dupChatDir, chatFiles } of duplicateMeta) {
+                        if (chatFiles.length > 0 && dupChatDir !== primaryChatDir) {
+                            fs.mkdirSync(primaryChatDir, { recursive: true });
+                            for (const chatFile of chatFiles) {
+                                const srcChat = path.join(dupChatDir, chatFile);
+                                if (!fs.existsSync(srcChat)) continue;
+                                const destChat = path.join(primaryChatDir, chatFile);
+                                if (!fs.existsSync(destChat)) {
+                                    moveFileSync(srcChat, destChat);
+                                    migratedChats += 1;
+                                } else {
+                                    const srcSha = sha256Buffer(fs.readFileSync(srcChat));
+                                    const destSha = sha256Buffer(fs.readFileSync(destChat));
+                                    if (srcSha === destSha) {
+                                        fs.unlinkSync(srcChat);
+                                    } else {
+                                        const base = path.parse(chatFile).name;
+                                        let suffixIndex = 1;
+                                        let mergedTarget = path.join(primaryChatDir, `${base} (合并-${suffixIndex}).jsonl`);
+                                        while (fs.existsSync(mergedTarget)) {
+                                            suffixIndex += 1;
+                                            mergedTarget = path.join(primaryChatDir, `${base} (合并-${suffixIndex}).jsonl`);
+                                        }
+                                        moveFileSync(srcChat, mergedTarget);
+                                        migratedChats += 1;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (dupChatDir !== primaryChatDir && fs.existsSync(dupChatDir)) {
+                            try {
+                                if (fs.readdirSync(dupChatDir).length === 0) {
+                                    fs.rmdirSync(dupChatDir);
+                                }
+                            } catch {
+                                // Ignore non-empty or concurrently removed directory
+                            }
+                        }
+
+                        if (userHandle) {
+                            updateLaunchEvents.run(primaryAvatar, userHandle, dup.avatar);
+                        }
+
+                        if (fs.existsSync(dupPath)) {
+                            fs.unlinkSync(dupPath);
+                        }
+                        invalidateThumbnail(dirs, 'avatar', dup.avatar);
+                        invalidateCharacterCovers(dirs, dup.avatar);
+                        evictCharacterCachesForFile(dupPath);
+                        invalidateChatSizeCache(dupChatDir);
+                        invalidateChatSizeCache(primaryChatDir);
+                        if (userHandle) {
+                            diskCache.syncQueue.add(userHandle);
+                        }
+                    }
+                }
+            }
+
+            if (!dryRun && dupToPrimaryMap.size > 0 && dirs.root) {
+                const storiesDir = getStoriesDirectory(request);
+                if (fs.existsSync(storiesDir)) {
+                    for (const file of fs.readdirSync(storiesDir)) {
+                        if (!file.endsWith('.json')) continue;
+                        const storyFilePath = path.join(storiesDir, file);
+                        try {
+                            const parsed = JSON.parse(fs.readFileSync(storyFilePath, 'utf8'));
+                            const replacementAvatar = dupToPrimaryMap.get(parsed?.characterAvatar);
+                            if (replacementAvatar && replacementAvatar !== parsed.characterAvatar) {
+                                parsed.characterAvatar = replacementAvatar;
+                                writeFileSyncAtomic(storyFilePath, JSON.stringify(parsed, null, 4), 'utf8');
+                                storySummaryCache.delete(storyFilePath);
+                                updatedStories += 1;
+                            }
+                        } catch {
+                            // Ignore malformed story files during deduplication
+                        }
+                    }
+                }
+            }
+
+            groups.sort((a, b) => a.name.localeCompare(b.name) || a.primaryAvatar.localeCompare(b.primaryAvatar));
+
+            return response.json({
+                dryRun,
+                duplicateGroups: groups.length,
+                redundantFiles,
+                reclaimedBytes,
+                migratedChats,
+                updatedStories,
+                groups,
+            });
+        } catch (error) {
+            console.error('AIBAR character deduplication failed:', error);
+            return response.status(publicErrorStatus(error)).json({ error: publicError(error, '角色去重失败') });
         }
     });
 });

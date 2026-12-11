@@ -98,34 +98,74 @@ export class CharacterIntroCache {
         this.maxPending = maxPending;
         this.tasks = new Map();
         this.memory = new Map();
+        this.dirSignatures = new Map();
         this.queue = [];
         this.active = 0;
+    }
+
+    #rememberMemory(memKey, value) {
+        if (this.memory.size >= 4096 && !this.memory.has(memKey)) {
+            const oldest = this.memory.keys().next().value;
+            if (oldest) this.memory.delete(oldest);
+        }
+        this.memory.set(memKey, value);
+    }
+
+    #syncDirectoryState(dir) {
+        let signature = 'missing';
+        try {
+            const stat = fs.statSync(dir);
+            if (stat.isDirectory()) {
+                signature = `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
+            }
+        } catch {
+            signature = 'missing';
+        }
+
+        const previous = this.dirSignatures.get(dir);
+        if (previous !== signature) {
+            this.dirSignatures.set(dir, signature);
+            const prefix = `${dir}\0`;
+            for (const [key, value] of [...this.memory.entries()]) {
+                if (key.startsWith(prefix) && (value === '' || signature === 'missing')) {
+                    this.memory.delete(key);
+                }
+            }
+        }
+        return signature !== 'missing';
     }
 
     read(hash) {
         if (!/^[a-f0-9]{64}$/.test(hash || '')) return null;
         const dir = this.directory();
+        const dirExists = this.#syncDirectoryState(dir);
         const memKey = `${dir}\0${hash}`;
         if (this.memory.has(memKey)) {
-            return this.memory.get(memKey);
+            const cached = this.memory.get(memKey);
+            return cached === '' ? null : cached;
         }
-        if (!fs.existsSync(dir)) {
+        if (!dirExists) {
+            this.#rememberMemory(memKey, '');
             return null;
         }
         try {
             const record = JSON.parse(fs.readFileSync(path.join(dir, `${hash}.json`), 'utf8'));
             const valid = record.hash === hash && typeof record.summary === 'string' ? record : null;
-            if (valid) {
-                if (this.memory.size >= 4096) {
-                    const oldest = this.memory.keys().next().value;
-                    if (oldest) this.memory.delete(oldest);
-                }
-                this.memory.set(memKey, valid);
-            }
+            this.#rememberMemory(memKey, valid || '');
             return valid;
         } catch {
+            this.#rememberMemory(memKey, '');
             return null;
         }
+    }
+
+    write(hash, record) {
+        const directory = this.directory();
+        const memKey = `${directory}\0${hash}`;
+        this.memory.delete(memKey);
+        fs.mkdirSync(directory, { recursive: true });
+        writeFileAtomicSync.sync(path.join(directory, `${hash}.json`), JSON.stringify(record), { mode: 0o600 });
+        this.#rememberMemory(memKey, record);
     }
 
     get(hash, loadCharacter) {
@@ -166,10 +206,7 @@ export class CharacterIntroCache {
             record = { hash, summary: '', retryAt: Date.now() + RETRY_DELAY };
         }
         try {
-            const directory = this.directory();
-            fs.mkdirSync(directory, { recursive: true });
-            writeFileAtomicSync.sync(path.join(directory, `${hash}.json`), JSON.stringify(record), { mode: 0o600 });
-            this.memory.set(`${directory}\0${hash}`, record);
+            this.write(hash, record);
         } catch {
             console.warn('AIBAR character introduction cache could not be saved.');
         }

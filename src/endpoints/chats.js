@@ -23,6 +23,7 @@ import {
     readFirstLine,
     isPathUnderParent,
 } from '../util.js';
+import { invalidateChatSizeCache } from './characters.js';
 
 const isBackupEnabled = !!getConfigValue('backups.chat.enabled', true, 'boolean');
 const maxTotalChatBackups = Number(getConfigValue('backups.chat.maxTotalBackups', -1, 'number'));
@@ -627,10 +628,11 @@ export async function trySaveChat(chatData, filePath, skipIntegrityCheck = false
         throw new IntegrityMismatchError(`Chat integrity check failed for "${filePath}". The expected integrity slug was "${chatIntegritySlug}".`);
     }
     // 版本比较与同步写入之间不能 await；上方完整性检查完成后再比较，防止覆盖网页的新消息。
-    if (expectedRevision !== undefined && expectedRevision !== getChatSnapshot(filePath).revision) {
+    if (expectedRevision !== undefined && expectedRevision !== getChatRevision(filePath)) {
         throw new ChatRevisionConflictError();
     }
     tryWriteFileSync(filePath, jsonlData);
+    invalidateChatSizeCache(path.dirname(filePath));
     getBackupFunction(handle)(backupDirectory, cardName, jsonlData);
     return chatRevision(jsonlData);
 }
@@ -639,6 +641,16 @@ export class ChatRevisionConflictError extends Error {}
 
 function chatRevision(text) {
     return crypto.createHash('sha256').update(text).digest('hex');
+}
+
+export function getChatRevision(filePath) {
+    let text = '';
+    try {
+        text = fs.readFileSync(filePath, 'utf8');
+    } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+    }
+    return chatRevision(text);
 }
 
 export function getChatSnapshot(filePath) {
@@ -783,6 +795,7 @@ router.post('/rename', validateAvatarUrlMiddleware, async function (request, res
 
         fs.copyFileSync(pathToOriginalFile, pathToRenamedFile);
         fs.unlinkSync(pathToOriginalFile);
+        invalidateChatSizeCache(pathToFolder);
         console.info('Successfully renamed chat file.');
         return response.send({ ok: true, sanitizedFileName });
     } catch (error) {
@@ -805,6 +818,7 @@ router.post('/delete', validateAvatarUrlMiddleware, function (request, response)
         }
         //Return success if the file was deleted.
         if (tryDeleteFile(chatFilePath)) {
+            invalidateChatSizeCache(path.dirname(chatFilePath));
             return response.send({ ok: true });
         } else {
             console.error('The chat file was not deleted.');
@@ -901,6 +915,7 @@ router.post('/group/import', function (request, response) {
         const pathToNewFile = path.join(request.user.directories.groupChats, `${chatname}.jsonl`);
         fs.copyFileSync(pathToUpload, pathToNewFile);
         fs.unlinkSync(pathToUpload);
+        invalidateChatSizeCache(request.user.directories.groupChats);
         return response.send({ res: chatname });
     } catch (error) {
         console.error(error);
@@ -967,6 +982,7 @@ router.post('/import', validateAvatarUrlMiddleware, function (request, response)
                 handleChat(chat);
             }
 
+            invalidateChatSizeCache(directoryPath);
             return response.send({ res: true, fileNames });
         }
 
@@ -1001,6 +1017,7 @@ router.post('/import', validateAvatarUrlMiddleware, function (request, response)
                 fs.copyFileSync(pathToUpload, filePath);
             }
             fs.unlinkSync(pathToUpload);
+            invalidateChatSizeCache(directoryPath);
             response.send({ res: true, fileNames });
         }
     } catch (error) {
@@ -1048,6 +1065,7 @@ router.post('/group/delete', (request, response) => {
 
         //Return success if the file was deleted.
         if (tryDeleteFile(chatFilePath)) {
+            invalidateChatSizeCache(request.user.directories.groupChats);
             return response.send({ ok: true });
         } else {
             console.error('The group chat file was not deleted.');

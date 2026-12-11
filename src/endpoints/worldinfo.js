@@ -36,16 +36,55 @@ export function readWorldInfoFile(directories, worldInfoName, allowDummy) {
 
 export const router = express.Router();
 
+const WORLDINFO_LIST_CONCURRENCY = 8;
+const WORLDINFO_LIST_CACHE_MAX = 2048;
+const worldInfoListCache = new Map();
+
+/**
+ * Invalidates cached World Info list metadata entries for a file or directory.
+ * @param {string} [targetPath] File or directory path; omit to clear all entries
+ */
+export function invalidateWorldInfoListCache(targetPath = '') {
+    if (!targetPath) {
+        worldInfoListCache.clear();
+        return;
+    }
+    const resolved = path.resolve(targetPath);
+    const prefix = `${resolved}${path.sep}`;
+    for (const key of [...worldInfoListCache.keys()]) {
+        if (key === resolved || key.startsWith(prefix)) {
+            worldInfoListCache.delete(key);
+        }
+    }
+}
+
+async function mapWorldFilesWithConcurrency(items, concurrency, worker) {
+    const results = new Array(items.length);
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+        while (cursor < items.length) {
+            const index = cursor++;
+            results[index] = await worker(items[index], index);
+        }
+    });
+    await Promise.all(workers);
+    return results;
+}
+
 router.post('/list', async (request, response) => {
     try {
-        const data = [];
         const jsonFiles = (await fs.promises.readdir(request.user.directories.worlds, { withFileTypes: true }))
             .filter((file) => file.isFile() && path.extname(file.name).toLowerCase() === '.json')
             .sort((a, b) => a.name.localeCompare(b.name));
 
-        for (const file of jsonFiles) {
+        const items = await mapWorldFilesWithConcurrency(jsonFiles, WORLDINFO_LIST_CONCURRENCY, async (file) => {
             try {
-                const filePath = path.join(request.user.directories.worlds, file.name);
+                const filePath = path.resolve(request.user.directories.worlds, file.name);
+                const stat = await fs.promises.stat(filePath);
+                const cached = worldInfoListCache.get(filePath);
+                if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+                    return cached.data;
+                }
                 const fileContents = await fs.promises.readFile(filePath, 'utf8');
                 const fileContentsParsed = tryParse(fileContents) || {};
                 const fileExtensions = fileContentsParsed?.extensions || {};
@@ -55,13 +94,19 @@ router.post('/list', async (request, response) => {
                     name: fileContentsParsed?.name || fileNameWithoutExt,
                     extensions: _.isObjectLike(fileExtensions) ? fileExtensions : {},
                 };
-                data.push(fileData);
+                if (worldInfoListCache.size >= WORLDINFO_LIST_CACHE_MAX && !worldInfoListCache.has(filePath)) {
+                    const oldest = worldInfoListCache.keys().next().value;
+                    if (oldest) worldInfoListCache.delete(oldest);
+                }
+                worldInfoListCache.set(filePath, { size: stat.size, mtimeMs: stat.mtimeMs, data: fileData });
+                return fileData;
             } catch (err) {
                 console.warn(`Error reading or parsing World Info file ${file.name}:`, err);
+                return null;
             }
-        }
+        });
 
-        return response.send(data);
+        return response.send(items.filter(Boolean));
     } catch (err) {
         console.error('Error reading World Info directory:', err);
         return response.sendStatus(500);
@@ -88,10 +133,11 @@ router.post('/delete', (request, response) => {
     const pathToWorldInfo = path.join(request.user.directories.worlds, filename);
 
     if (!fs.existsSync(pathToWorldInfo)) {
-        throw new Error(`World info file ${filename} doesn't exist.`);
+        return response.status(404).send(`World info file ${filename} doesn't exist.`);
     }
 
     fs.unlinkSync(pathToWorldInfo);
+    invalidateWorldInfoListCache(pathToWorldInfo);
 
     return response.sendStatus(200);
 });
@@ -128,6 +174,7 @@ router.post('/import', (request, response) => {
     }
 
     writeFileAtomicSync(pathToNewFile, fileContents);
+    invalidateWorldInfoListCache(pathToNewFile);
     return response.send({ name: worldName });
 });
 
@@ -152,6 +199,7 @@ router.post('/edit', (request, response) => {
     const pathToFile = path.join(request.user.directories.worlds, filename);
 
     writeFileAtomicSync(pathToFile, JSON.stringify(request.body.data, null, 4));
+    invalidateWorldInfoListCache(pathToFile);
 
     return response.send({ ok: true });
 });

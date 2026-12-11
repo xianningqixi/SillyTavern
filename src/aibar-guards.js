@@ -22,7 +22,6 @@ export const AIBAR_LEGACY_PROVIDER_ROUTES = Object.freeze([
     '/api/extra/classify',
     '/api/extra/caption',
     '/api/search',
-    '/api/extensions',
     '/api/assets',
     '/api/data-maid',
     '/api/backends/text-completions',
@@ -54,12 +53,29 @@ export function passwordChangeGuard(request, response, next) {
 }
 
 /**
+ * Permits authenticated GET /api/extensions/discover for /st-compat/ client
+ * extensions (TavernHelper, ST-Prompt-Template, built-in regex) while blocking
+ * all mutation/git subroutes (/install, /update, /delete, /move, /branches, etc.)
+ * for non-administrators.
+ * @type {import('express').RequestHandler}
+ */
+export function extensionsGuard(request, response, next) {
+    if (request.user?.profile?.admin) return next();
+    if (request.method === 'GET' && String(request.path || '').replace(/\/+$/, '') === '/discover' && request.user) {
+        return next();
+    }
+    return response.status(403).json({ error: '当前页面请使用 AIBAR 管理员提供的模型服务' });
+}
+
+/**
  * @param {import('express').Express} app The Express app to use
  */
 export function applyAibarProviderGuards(app) {
     // 密钥管理只允许管理员使用：普通用户走共享模型，不需要接触任何 API Key。
     app.use('/api/secrets', requireAdminMiddleware);
     app.use('/api/users/change-password', passwordChangeGuard);
+    // 普通用户在 /st-compat/ 仅允许只读发现已安装扩展，禁止安装/更新/删除/分支切换等 Git 写操作。
+    app.use('/api/extensions', extensionsGuard);
     // 阻断普通用户经上游子路由发起任意外部/本地 SSRF 请求，同时保留 /st-compat 所需的本地分词与预设读取。
     app.use('/api/tokenizers/remote', legacyProviderGuard);
     app.use('/api/content/importURL', legacyProviderGuard);

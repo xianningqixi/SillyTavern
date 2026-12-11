@@ -51,9 +51,22 @@ async function handleThumbnailJob(job) {
         height,
         pngFormat = false,
         quality = 95,
+        maxDimension = 8192,
+        maxPixels = 25_000_000,
     } = job;
 
     const fileBuffer = await readPixelOnlyPngFromFile(sourcePath);
+    const dims = imageSize(fileBuffer);
+    if (
+        !dims?.width
+        || !dims?.height
+        || dims.width > maxDimension
+        || dims.height > maxDimension
+        || (dims.width * dims.height) > maxPixels
+    ) {
+        throw new Error('Image dimensions exceed safe decoding limits');
+    }
+
     const image = await Jimp.read(fileBuffer);
     const originalWidth = image.bitmap.width;
     const originalHeight = image.bitmap.height;

@@ -62,7 +62,7 @@ function extractChunks(image) {
  * @param {Uint8Array} data chunk data
  * @returns {{ keyword: string, text: string } | null}
  */
-const MAX_PNG_TEXT_INFLATE_BYTES = 16 * 1024 * 1024;
+const MAX_PNG_TEXT_INFLATE_BYTES = 32 * 1024 * 1024;
 
 function decodeZtxtChunk(data) {
     const buffer = Buffer.from(data);
@@ -183,21 +183,28 @@ function resolveCharacterFromScannedChunks({ hasAnyTextChunk, candidates }) {
  * @param {string} data Character data to write
  * @returns {Buffer} PNG image buffer with metadata
  */
-export const write = (image, data) => {
-    const chunks = extractChunks(image);
-    const tEXtChunks = chunks.filter(chunk => chunk.name === 'tEXt');
-
-    // Remove existing tEXt chunks
-    for (const tEXtChunk of tEXtChunks) {
-        const decoded = decodePngTextChunkFast(tEXtChunk.data);
-        if (decoded && (decoded.keyword.toLowerCase() === 'chara' || decoded.keyword.toLowerCase() === 'ccv3')) {
-            chunks.splice(chunks.indexOf(tEXtChunk), 1);
-        }
+function isCharacterTextChunk(chunk) {
+    if (chunk.name !== 'tEXt' && chunk.name !== 'zTXt' && chunk.name !== 'iTXt') {
+        return false;
     }
+    const raw = Buffer.isBuffer(chunk.data)
+        ? chunk.data
+        : Buffer.from(chunk.data.buffer, chunk.data.byteOffset, chunk.data.byteLength);
+    const nul = raw.indexOf(0);
+    if (nul < 1 || nul > 79) return false;
+    const keyword = raw.toString('latin1', 0, nul).toLowerCase();
+    return keyword === 'chara' || keyword === 'ccv3';
+}
+
+export const write = (image, data) => {
+    const chunks = extractChunks(image).filter(chunk => !isCharacterTextChunk(chunk));
+
+    let insertAt = chunks.findIndex(chunk => chunk.name === 'IEND');
+    if (insertAt < 0) insertAt = chunks.length;
 
     // Add new v2 chunk before the IEND chunk
     const base64EncodedData = Buffer.from(data, 'utf8').toString('base64');
-    chunks.splice(-1, 0, PNGtext.encode('chara', base64EncodedData));
+    chunks.splice(insertAt++, 0, PNGtext.encode('chara', base64EncodedData));
 
     // Try adding v3 chunk before the IEND chunk
     try {
@@ -206,8 +213,8 @@ export const write = (image, data) => {
         v3Data.spec = 'chara_card_v3';
         v3Data.spec_version = '3.0';
 
-        const base64EncodedData = Buffer.from(JSON.stringify(v3Data), 'utf8').toString('base64');
-        chunks.splice(-1, 0, PNGtext.encode('ccv3', base64EncodedData));
+        const base64EncodedV3 = Buffer.from(JSON.stringify(v3Data), 'utf8').toString('base64');
+        chunks.splice(insertAt, 0, PNGtext.encode('ccv3', base64EncodedV3));
     } catch (error) {
         // Ignore errors when adding v3 chunk
     }

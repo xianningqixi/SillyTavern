@@ -7,6 +7,8 @@ import sanitize from 'sanitize-filename';
 import { sync as writeFileSyncAtomic } from 'write-file-atomic';
 
 import { publicError, publicErrorStatus } from '../aibar-errors.js';
+import { invalidateCharacterCovers } from '../aibar-character-covers.js';
+import { characterContentHash } from '../aibar-character-summary.js';
 import { createDiscordPublishQueue, normalizeDiscordFetchConcurrency } from '../aibar-discord-publish-queue.js';
 import { getConfigValue } from '../util.js';
 import { createUserRateLimiter } from '../aibar-rate-limit.js';
@@ -17,6 +19,7 @@ import {
     externalVersionKeys,
     getManagedWorkRow,
     getWorkRow,
+    isSafePrivateFileName,
     nowIso,
     publishCommunitySource,
     resolveCommunityAsset,
@@ -24,7 +27,7 @@ import {
     workStats,
 } from '../aibar-community-shared.js';
 import { requireAdminMiddleware } from '../users.js';
-import { importCharacterBuffer } from './characters.js';
+import { evictCharacterCachesForFile, getCharaCardV2, importCharacterBuffer } from './characters.js';
 import { invalidateThumbnail } from './thumbnails.js';
 import {
     DiscordImportFetchError,
@@ -578,11 +581,19 @@ router.post('/admin/discord-import/items/:itemId/fail', requireAdminMiddleware, 
  * @param {import('express').Request} request 已认证的管理员请求
  * @param {string} sourceId 私人角色文件名（含 .png）
  * @param {object} discordSource normalizeDiscordPublicSource 的产物
+ * @param {{ rawFileSha256?: string }} [options] 原始附件字节 SHA-256（避免重编码导致重复版本）
  * @returns {Promise<{ status: 'published' | 'duplicate', versionId: string, work: object, created?: boolean }>}
  */
-async function publishDiscordCharacter(request, sourceId, discordSource) {
+async function publishDiscordCharacter(request, sourceId, discordSource, { rawFileSha256 } = {}) {
     const source = await capturePrivateSource(request, 'character', sourceId);
     const fileSha256 = crypto.createHash('sha256').update(fs.readFileSync(source.characterPath)).digest('hex');
+    const rawCard = source.payload?.character;
+    const contentHash = rawCard
+        ? (characterContentHash(rawCard) || characterContentHash(getCharaCardV2(rawCard, request.user.directories, false)))
+        : undefined;
+    const primaryShaKey = rawFileSha256 || fileSha256;
+    const contentShaKey = contentHash ? `content:${contentHash}` : primaryShaKey;
+    const persistedSha256 = rawFileSha256 || (contentHash ? `content:${contentHash}` : fileSha256);
     const db = getCommunityDb();
 
     const duplicate = db.prepare(`
@@ -590,10 +601,10 @@ async function publishDiscordCharacter(request, sourceId, discordSource) {
         FROM work_versions v
         JOIN works w ON w.id = v.work_id
         WHERE w.type = 'character' AND w.status = 'published'
-          AND v.external_sha256 = ?
+          AND v.external_sha256 IN (?, ?)
         ORDER BY v.created_at DESC
         LIMIT 1
-    `).get(fileSha256);
+    `).get(primaryShaKey, contentShaKey);
     if (duplicate) {
         const row = getWorkRow(duplicate.work_id);
         if (!row) throw new CommunityPublishError('重复作品已不可见，请重试发布', 409);
@@ -622,7 +633,7 @@ async function publishDiscordCharacter(request, sourceId, discordSource) {
         sourceUrl: discordSource.sourceUrl,
         authorName: discordSource.authorName,
         fileName: path.basename(source.characterPath),
-        fileSha256,
+        fileSha256: persistedSha256,
         importedAt: nowIso(),
     };
     const result = await publishCommunitySource(request, {
@@ -642,10 +653,26 @@ async function publishDiscordCharacter(request, sourceId, discordSource) {
 }
 
 router.post('/works/publish-discord', requireAdminMiddleware, async (request, response) => {
+    const sourceId = String(request.body?.sourceId || '');
+    const cleanupStagedSource = request.body?.cleanupStagedSource === true;
+    let stagedPath = '';
+    if (
+        cleanupStagedSource
+        && request.user?.directories?.characters
+        && isSafePrivateFileName(sourceId, '.png')
+        && sanitize(sourceId) === sourceId
+    ) {
+        const charactersDir = path.resolve(request.user.directories.characters);
+        const candidate = path.resolve(charactersDir, sourceId);
+        if (candidate.startsWith(`${charactersDir}${path.sep}`)) {
+            stagedPath = candidate;
+        }
+    }
+    let publishCompleted = false;
     try {
-        const sourceId = String(request.body?.sourceId || '');
         const discordSource = normalizeDiscordPublicSource(request.body?.source);
         const result = await discordPublishQueue.publish(() => publishDiscordCharacter(request, sourceId, discordSource));
+        publishCompleted = result.status === 'published' || result.status === 'duplicate';
         return response.status(result.status === 'published' && result.created ? 201 : 200).json({
             status: result.status,
             versionId: result.versionId,
@@ -655,6 +682,17 @@ router.post('/works/publish-discord', requireAdminMiddleware, async (request, re
         console.error('AIBAR Discord public publish failed:', error);
         const status = error instanceof CommunityPublishError ? error.status : 400;
         return response.status(status).json({ error: publicError(error, '请求处理失败') });
+    } finally {
+        if (publishCompleted && stagedPath) {
+            try {
+                if (fs.existsSync(stagedPath)) fs.unlinkSync(stagedPath);
+                invalidateThumbnail(request.user.directories, 'avatar', sourceId);
+                invalidateCharacterCovers(request.user.directories, sourceId);
+                evictCharacterCachesForFile(stagedPath);
+            } catch {
+                // Best-effort staged source cleanup
+            }
+        }
     }
 });
 
@@ -697,10 +735,29 @@ router.post('/works/publish-discord-batch', requireAdminMiddleware, discordBatch
         const results = await runDiscordPublishBatch(items, {
             fetchItem: item => fetchDiscordAttachment(item.url),
             publishItem: async (item, fetched) => {
+                const rawFileSha256 = crypto.createHash('sha256').update(fetched.buffer).digest('hex');
+                const db = getCommunityDb();
+                const preExisting = db.prepare(`
+                    SELECT w.id AS work_id, v.id AS version_id
+                    FROM work_versions v
+                    JOIN works w ON w.id = v.work_id
+                    WHERE w.type = 'character' AND w.status = 'published'
+                      AND v.external_sha256 = ?
+                    ORDER BY v.created_at DESC
+                    LIMIT 1
+                `).get(rawFileSha256);
+                if (preExisting && getWorkRow(preExisting.work_id)) {
+                    return {
+                        status: 'duplicate',
+                        versionId: preExisting.version_id,
+                        workId: preExisting.work_id,
+                    };
+                }
+
                 const fileName = await importCharacterBuffer(fetched.buffer, item.format, request);
                 const stagedAvatar = `${fileName}.png`;
                 try {
-                    const published = await publishDiscordCharacter(request, stagedAvatar, item.source);
+                    const published = await publishDiscordCharacter(request, stagedAvatar, item.source, { rawFileSha256 });
                     return { status: published.status, versionId: published.versionId, workId: published.work.id };
                 } finally {
                     // 批量同步面向公共社区目录，发布或去重完成后立即回收管理员私人目录的临时中转卡，防止堆积数 GB 副本。
@@ -708,6 +765,8 @@ router.post('/works/publish-discord-batch', requireAdminMiddleware, discordBatch
                         const stagedPath = path.join(request.user.directories.characters, stagedAvatar);
                         if (fs.existsSync(stagedPath)) fs.unlinkSync(stagedPath);
                         invalidateThumbnail(request.user.directories, 'avatar', stagedAvatar);
+                        invalidateCharacterCovers(request.user.directories, stagedAvatar);
+                        evictCharacterCachesForFile(stagedPath);
                     } catch {
                         // Best-effort staging cleanup
                     }

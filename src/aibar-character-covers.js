@@ -65,6 +65,31 @@ function resolveAbortSignal(signalOrOptions) {
 }
 
 /**
+ * Fast synchronous check for whether a character already has a valid cached WebP cover on disk.
+ * @param {import('./users.js').UserDirectoryList} directories
+ * @param {string} file
+ * @returns {boolean}
+ */
+export function hasCachedCharacterCover(directories, file) {
+    if (!directories?.characters || !directories?.thumbnailsAvatar || !file || path.basename(file) !== file) {
+        return false;
+    }
+    try {
+        const source = path.resolve(directories.characters, file);
+        const stat = fs.statSync(source);
+        if (!stat.isFile()) return false;
+        const prefix = filePrefixFor(file);
+        const version = hash(JSON.stringify([file, stat.size, stat.mtimeMs, stat.ctimeMs])).slice(0, 32);
+        const coverDir = path.resolve(directories.thumbnailsAvatar, COVER_DIR_NAME);
+        if (fs.existsSync(path.resolve(coverDir, `${prefix}-${version}.webp`))) return true;
+        const legacyVersion = hash(JSON.stringify([file, stat.size, stat.mtimeMs, stat.ctimeMs]));
+        return fs.existsSync(path.resolve(coverDir, `${legacyVersion}.webp`));
+    } catch {
+        return false;
+    }
+}
+
+/**
  * Remove all cached 512x512 WebP covers for a character filename.
  * @param {import('./users.js').UserDirectoryList} directories
  * @param {string} file

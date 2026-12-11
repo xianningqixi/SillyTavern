@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { Buffer } from 'node:buffer';
 
 export const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+const PNG_IEND_CHUNK = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]);
 
 const STRIPPED_METADATA_CHUNKS = new Set(['tEXt', 'zTXt', 'iTXt', 'eXIf']);
 const TEXTUAL_CHUNKS = new Set(['tEXt', 'zTXt', 'iTXt']);
@@ -106,6 +107,7 @@ export async function readPixelOnlyPngFromFile(filePath) {
         /** @type {Array<{ start: number, end: number }>} */
         const keepSpans = [{ start: 0, end: 8 }];
         let offset = 8;
+        let sawIdat = false;
         let sawIend = false;
 
         while (offset + 8 <= fileSize) {
@@ -117,6 +119,9 @@ export async function readPixelOnlyPngFromFile(filePath) {
             const chunkEnd = offset + 12 + length;
             if (chunkEnd > fileSize) break;
 
+            if (name === 'IDAT') {
+                sawIdat = true;
+            }
             if (!STRIPPED_METADATA_CHUNKS.has(name)) {
                 const prev = keepSpans[keepSpans.length - 1];
                 if (prev && prev.end === offset) {
@@ -133,15 +138,16 @@ export async function readPixelOnlyPngFromFile(filePath) {
             }
         }
 
-        if (!sawIend) {
+        if (!sawIend && !sawIdat) {
             return await handle.readFile();
         }
 
+        const appendSyntheticIend = !sawIend && sawIdat;
         let totalBytes = 0;
         for (const span of keepSpans) {
             totalBytes += (span.end - span.start);
         }
-        const out = Buffer.allocUnsafe(totalBytes);
+        const out = Buffer.allocUnsafe(totalBytes + (appendSyntheticIend ? PNG_IEND_CHUNK.length : 0));
         let writeOffset = 0;
         for (const span of keepSpans) {
             const spanLen = span.end - span.start;
@@ -158,7 +164,11 @@ export async function readPixelOnlyPngFromFile(filePath) {
             }
             writeOffset += readSoFar;
         }
-        return writeOffset === totalBytes ? out : out.subarray(0, writeOffset);
+        if (appendSyntheticIend) {
+            PNG_IEND_CHUNK.copy(out, writeOffset);
+            writeOffset += PNG_IEND_CHUNK.length;
+        }
+        return writeOffset === out.length ? out : out.subarray(0, writeOffset);
     } finally {
         await handle.close();
     }

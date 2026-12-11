@@ -6,8 +6,10 @@ import express from 'express';
 import { sync as writeFileSyncAtomic } from 'write-file-atomic';
 
 import { publicError, publicErrorStatus } from '../aibar-errors.js';
+import { characterContentHash } from '../aibar-character-summary.js';
 import { createUserRateLimiter } from '../aibar-rate-limit.js';
-import { getCommunityDb, getCommunityRoot, hashInviteCode } from '../aibar-community-db.js';
+import { buildWorkVersionPreviewJson, getCommunityDb, getCommunityRoot, hashInviteCode } from '../aibar-community-db.js';
+import { parse } from '../character-card-parser.js';
 import {
     CommunityPublishError,
     createRollbackJournal,
@@ -28,7 +30,10 @@ import {
     workStats,
 } from '../aibar-community-shared.js';
 import { requireAdminMiddleware } from '../users.js';
+import { compareDuplicateCardPriority } from './aibar-library.js';
+import { evictCharacterCachesForFile, getCharaCardV2, scanCharacterList } from './characters.js';
 import { generateThumbnail } from './thumbnails.js';
+import { invalidateWorldInfoListCache } from './worldinfo.js';
 import { withUserLock } from '../aibar-user-locks.js';
 import {
     ensureCommunityCoverPreview,
@@ -81,6 +86,7 @@ function installStoryDependencies(request, dependencies, story, journal = null) 
             JSON.stringify(worldDependency.data, null, 4),
             'utf8',
         );
+        invalidateWorldInfoListCache(request.user.directories.worlds);
         world = worldName;
     }
 
@@ -202,9 +208,15 @@ router.post('/works/list', (request, response) => {
         if (search) {
             // 转义 LIKE 通配符，防止用户输入 % 或 _ 扫描全表内容。
             const escapedSearch = search.replace(/[\\%_]/g, '\\$&');
-            where.push('(w.title LIKE ? ESCAPE \'\\\' OR w.summary LIKE ? ESCAPE \'\\\' OR w.author_name LIKE ? ESCAPE \'\\\' OR w.author_handle LIKE ? ESCAPE \'\\\')');
+            where.push(`(
+                w.title LIKE ? ESCAPE '\\'
+                OR w.summary LIKE ? ESCAPE '\\'
+                OR w.author_name LIKE ? ESCAPE '\\'
+                OR w.author_handle LIKE ? ESCAPE '\\'
+                OR EXISTS (SELECT 1 FROM work_tags swt WHERE swt.version_id = w.latest_version_id AND swt.tag LIKE ? ESCAPE '\\')
+            )`);
             const query = `%${escapedSearch}%`;
-            params.push(query, query, query, query);
+            params.push(query, query, query, query, query);
         }
         if (tag) {
             where.push('EXISTS (SELECT 1 FROM work_tags wt WHERE wt.version_id = w.latest_version_id AND wt.tag = ?)');
@@ -231,7 +243,7 @@ router.post('/works/list', (request, response) => {
 
         const rows = db.prepare(`
             SELECT * FROM (${workSelect}${where.length ? ` WHERE ${where.join(' AND ')}` : ''}) ranked
-            ORDER BY ${orderBy.replaceAll('w.', 'ranked.')}
+            ORDER BY ${orderBy.replaceAll('w.', 'ranked.')}, ranked.published_at DESC, ranked.id DESC
             LIMIT ? OFFSET ?
         `).all(...params, pageSize, (page - 1) * pageSize);
         const enrichment = getWorkListEnrichment(rows, request.user.profile.handle);
@@ -252,12 +264,26 @@ router.post('/works/list', (request, response) => {
 router.post('/works/tags', (request, response) => {
     try {
         const db = getCommunityDb();
-        const type = ['character', 'story', 'mod'].includes(request.body.type) ? request.body.type : '';
+        const type = ['character', 'story', 'mod'].includes(request.body?.type) ? request.body.type : '';
+        const search = String(request.body?.search || '').trim().slice(0, 32);
+        const rawLimit = request.body?.limit;
+        let limit = 60;
+        if (rawLimit !== undefined && rawLimit !== null && rawLimit !== '') {
+            const numericLimit = Number(rawLimit);
+            if (Number.isFinite(numericLimit)) {
+                limit = Math.min(300, Math.max(1, Math.floor(numericLimit)));
+            }
+        }
         const params = [];
         let where = 'w.status = \'published\'';
         if (type) {
             where += ' AND w.type = ?';
             params.push(type);
+        }
+        if (search) {
+            const escapedSearch = search.replace(/[\\%_]/g, '\\$&');
+            where += ' AND wt.tag LIKE ? ESCAPE \'\\\'';
+            params.push(`%${escapedSearch}%`);
         }
         const tags = db.prepare(`
             SELECT wt.tag AS tag, COUNT(*) AS count
@@ -266,8 +292,8 @@ router.post('/works/tags', (request, response) => {
             WHERE ${where}
             GROUP BY wt.tag
             ORDER BY count DESC, wt.tag ASC
-            LIMIT 60
-        `).all(...params);
+            LIMIT ?
+        `).all(...params, limit);
         return response.json({ tags });
     } catch (error) {
         console.error('AIBAR work tags failed:', error);
@@ -308,29 +334,42 @@ router.post('/works/get', (request, response) => {
         }));
         let mod;
         let preview;
-        const latest = db.prepare('SELECT id, payload_json FROM work_versions WHERE id = ?').get(row.latest_version_id);
-        const snapshot = safeJson(latest?.payload_json, null);
+        const latest = db.prepare('SELECT id, preview_json FROM work_versions WHERE id = ?').get(row.latest_version_id);
+        let parsedPreview = latest?.preview_json ? safeJson(latest.preview_json, null) : null;
+        if (!parsedPreview && latest?.id) {
+            const fallback = db.prepare('SELECT payload_json FROM work_versions WHERE id = ?').get(latest.id);
+            const snapshot = safeJson(fallback?.payload_json, null);
+            if (row.type === 'mod' && snapshot?.mod) {
+                const normalized = normalizeModSnapshot(snapshot.mod);
+                parsedPreview = {
+                    mod: {
+                        name: normalized.name,
+                        description: normalized.description,
+                        content: normalized.content,
+                        position: normalized.position,
+                    },
+                };
+            } else {
+                const built = buildWorkVersionPreviewJson(row.type, snapshot);
+                parsedPreview = built ? safeJson(built, null) : null;
+            }
+        }
         if (row.type === 'mod') {
-            const normalized = normalizeModSnapshot(snapshot?.mod);
-            mod = {
-                name: normalized.name,
-                description: normalized.description,
-                content: normalized.content,
-                position: normalized.position,
-            };
-        } else if (snapshot) {
-            const charData = snapshot.character?.data || snapshot.character || {};
-            const storyData = snapshot.story || {};
-            const opening = String(storyData.openingAssistantMessage || charData.first_mes || '').trim().slice(0, 800);
-            const scenario = String(storyData.scenario || charData.scenario || '').trim().slice(0, 600);
-            const description = String(charData.creator_notes || charData.description || '').trim().slice(0, 600);
-            const altList = Array.isArray(charData.alternate_greetings) ? charData.alternate_greetings.filter(Boolean) : [];
+            if (parsedPreview?.mod) {
+                mod = {
+                    name: String(parsedPreview.mod.name || ''),
+                    description: String(parsedPreview.mod.description || ''),
+                    content: String(parsedPreview.mod.content || ''),
+                    position: String(parsedPreview.mod.position || ''),
+                };
+            }
+        } else if (parsedPreview) {
             preview = {
-                characterName: String(charData.name || '').trim().slice(0, 120),
-                openingGreeting: opening,
-                scenario,
-                description,
-                alternateGreetingCount: altList.length,
+                characterName: String(parsedPreview.characterName || ''),
+                openingGreeting: String(parsedPreview.openingGreeting || ''),
+                scenario: String(parsedPreview.scenario || ''),
+                description: String(parsedPreview.description || ''),
+                alternateGreetingCount: Number(parsedPreview.alternateGreetingCount || 0),
             };
         }
         let myLaunchedCopy = null;
@@ -623,148 +662,187 @@ function findReusableLaunchCopy(db, request, work, version) {
     return null;
 }
 
-router.post('/works/launch', launchRateLimiter, async (request, response) => {
-    const journal = createRollbackJournal();
+async function findReusableCharacterByContentHash(request, version) {
     try {
-        const db = getCommunityDb();
-        const work = getWorkRow(String(request.body.id || ''));
-        if (!work) return response.status(404).json({ error: '作品不存在' });
-        const versionId = String(request.body.versionId || work.latest_version_id);
-        const version = db.prepare('SELECT * FROM work_versions WHERE id = ? AND work_id = ?').get(versionId, work.id);
-        if (!version) return response.status(404).json({ error: '作品版本不存在' });
+        const assetPath = resolveCommunityAsset(version.asset_path);
+        const raw = await parse(assetPath, 'png');
+        if (!raw) return null;
+        const v2Card = getCharaCardV2(JSON.parse(raw), request.user.directories, false);
+        const targetHash = v2Card ? characterContentHash(v2Card) : undefined;
+        if (!targetHash) return null;
 
-        const snapshot = safeJson(version.payload_json, null);
-        if (!snapshot) throw new Error('Invalid work snapshot');
+        const charactersDir = path.resolve(request.user.directories.characters);
+        const summaries = await scanCharacterList(request.user.directories, 'aibar-summary');
+        const matches = summaries.filter((item) => {
+            if (item?.content_hash !== targetHash || !isSafePrivateFileName(item?.avatar, '.png')) return false;
+            const candidatePath = path.resolve(charactersDir, item.avatar);
+            if (!candidatePath.startsWith(`${charactersDir}${path.sep}`)) return false;
+            try {
+                return fs.statSync(candidatePath).isFile();
+            } catch {
+                return false;
+            }
+        });
+        if (!matches.length) return null;
+        matches.sort(compareDuplicateCardPriority);
+        const chosen = matches[0].avatar;
+        return { avatar: chosen, story: null, privateSourceId: chosen };
+    } catch {
+        return null;
+    }
+}
 
-        if (work.type === 'mod') {
-            const sourceMod = normalizeModSnapshot(snapshot.mod);
-            const { installedMods } = await withUserLock(
-                request.user?.profile?.handle,
-                () => installMods(request, [sourceMod], { journal }),
-            );
-            const mod = installedMods[0];
-            if (!mod) throw new Error('提示词 MOD 导入失败');
+router.post('/works/launch', launchRateLimiter, async (request, response) => {
+    return withUserLock(request.user?.profile?.handle, async () => {
+        const journal = createRollbackJournal();
+        try {
+            const db = getCommunityDb();
+            const work = getWorkRow(String(request.body.id || ''));
+            if (!work) return response.status(404).json({ error: '作品不存在' });
+            const versionId = String(request.body.versionId || work.latest_version_id);
 
-            const launchId = crypto.randomUUID();
-            db.prepare(`
-                INSERT INTO launch_events (id, work_id, version_id, user_handle, private_source_id, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-            `).run(launchId, work.id, version.id, request.user.profile.handle, mod.id, nowIso());
-            journal.commit();
-            return response.status(201).json({ launchId, type: 'mod', mod });
-        }
+            const version = work.type === 'character'
+                ? db.prepare(`
+                    SELECT id, work_id, version_number, version_note, title, summary, asset_path, cover_path, created_at
+                    FROM work_versions WHERE id = ? AND work_id = ?
+                `).get(versionId, work.id)
+                : db.prepare(`
+                    SELECT id, work_id, version_number, version_note, title, summary, payload_json, asset_path, cover_path, created_at
+                    FROM work_versions WHERE id = ? AND work_id = ?
+                `).get(versionId, work.id);
+            if (!version) return response.status(404).json({ error: '作品版本不存在' });
 
-        if (work.type === 'story') {
-            resolveStoryModDependencies(snapshot.story, snapshot.dependencies?.mods);
-            resolveStoryWorldDependency(snapshot.story, snapshot.dependencies);
-        }
+            let snapshot = null;
+            if (work.type !== 'character') {
+                snapshot = safeJson(version.payload_json, null);
+                if (!snapshot) throw new Error('Invalid work snapshot');
+            }
 
-        const reusable = findReusableLaunchCopy(db, request, work, version);
-        if (reusable) {
-            const avatar = reusable.avatar;
-            const characterBase = avatar.replace(/\.png$/i, '');
+            if (work.type === 'mod') {
+                const sourceMod = normalizeModSnapshot(snapshot.mod);
+                const { installedMods } = installMods(request, [sourceMod], { journal });
+                const mod = installedMods[0];
+                if (!mod) throw new Error('提示词 MOD 导入失败');
+
+                const launchId = crypto.randomUUID();
+                db.prepare(`
+                    INSERT INTO launch_events (id, work_id, version_id, user_handle, private_source_id, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                `).run(launchId, work.id, version.id, request.user.profile.handle, mod.id, nowIso());
+                journal.commit();
+                return response.status(201).json({ launchId, type: 'mod', mod });
+            }
+
+            if (work.type === 'story') {
+                resolveStoryModDependencies(snapshot.story, snapshot.dependencies?.mods);
+                resolveStoryWorldDependency(snapshot.story, snapshot.dependencies);
+            }
+
+            let reusable = findReusableLaunchCopy(db, request, work, version);
+            if (!reusable && work.type === 'character') {
+                reusable = await findReusableCharacterByContentHash(request, version);
+            }
+            if (reusable) {
+                const avatar = reusable.avatar;
+                const characterBase = avatar.replace(/\.png$/i, '');
+                if (request.user.directories.thumbnailsAvatar) {
+                    const thumbnailPath = path.join(request.user.directories.thumbnailsAvatar, avatar);
+                    if (!fs.existsSync(thumbnailPath)) {
+                        journal.captureFile(thumbnailPath);
+                        const thumbnail = await generateThumbnail(request.user.directories, 'avatar', avatar);
+                        if (!thumbnail.path) console.warn(`AIBAR failed to pre-generate private avatar thumbnail for ${avatar}`);
+                    }
+                }
+                const chatDirectory = path.join(request.user.directories.chats, characterBase);
+                journal.captureDirectory(chatDirectory);
+                fs.mkdirSync(chatDirectory, { recursive: true });
+
+                const launchId = crypto.randomUUID();
+                db.prepare(`
+                    INSERT INTO launch_events (id, work_id, version_id, user_handle, private_source_id, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                `).run(launchId, work.id, version.id, request.user.profile.handle, reusable.privateSourceId, nowIso());
+                journal.commit();
+                return response.status(201).json({
+                    launchId,
+                    type: work.type,
+                    avatar,
+                    story: reusable.story,
+                    installedMods: [],
+                    reused: true,
+                });
+            }
+
+            journal.captureDirectory(request.user.directories.characters);
+            fs.mkdirSync(request.user.directories.characters, { recursive: true });
+            const characterBase = uniqueName(request.user.directories.characters, version.title, '.png');
+            const avatar = `${characterBase}.png`;
+            const characterPath = path.join(request.user.directories.characters, avatar);
+            journal.captureFile(characterPath);
+            fs.copyFileSync(resolveCommunityAsset(version.asset_path), characterPath);
+            evictCharacterCachesForFile(characterPath);
             if (request.user.directories.thumbnailsAvatar) {
                 const thumbnailPath = path.join(request.user.directories.thumbnailsAvatar, avatar);
-                if (!fs.existsSync(thumbnailPath)) {
-                    journal.captureFile(thumbnailPath);
-                    const thumbnail = await generateThumbnail(request.user.directories, 'avatar', avatar);
-                    if (!thumbnail.path) console.warn(`AIBAR failed to pre-generate private avatar thumbnail for ${avatar}`);
-                }
+                journal.captureFile(thumbnailPath);
+                const thumbnail = await generateThumbnail(request.user.directories, 'avatar', avatar);
+                if (!thumbnail.path) console.warn(`AIBAR failed to pre-generate private avatar thumbnail for ${avatar}`);
             }
             const chatDirectory = path.join(request.user.directories.chats, characterBase);
             journal.captureDirectory(chatDirectory);
             fs.mkdirSync(chatDirectory, { recursive: true });
 
+            let story = null;
+            let installedMods = [];
+            let privateSourceId = avatar;
+            if (work.type === 'story') {
+                const storiesDirectory = path.resolve(request.user.directories.root, 'aibar', 'stories');
+                journal.captureDirectory(storiesDirectory);
+                fs.mkdirSync(storiesDirectory, { recursive: true });
+                const storyId = crypto.randomUUID();
+                const copiedAt = nowIso();
+                const installed = installStoryDependencies(request, snapshot.dependencies, snapshot.story, journal);
+                installedMods = installed.installedMods;
+                const cover = copyStoryCover(request, version, storyId, journal);
+                const sharedModelId = String(snapshot.story?.modelProfileId || '');
+                const sharedModel = sharedModelId
+                    ? db.prepare('SELECT id FROM shared_models WHERE id = ? AND enabled = 1').get(sharedModelId)
+                    : null;
+                story = {
+                    ...snapshot.story,
+                    id: storyId,
+                    characterAvatar: avatar,
+                    ...cover,
+                    world: installed.world,
+                    modIds: installed.modIds,
+                    modelProfileId: sharedModel?.id || '',
+                    createdAt: copiedAt,
+                    updatedAt: copiedAt,
+                    sourceCommunityWorkId: work.id,
+                    sourceCommunityVersionId: version.id,
+                };
+                const storyPath = path.join(storiesDirectory, `${storyId}.json`);
+                journal.captureFile(storyPath);
+                writeFileSyncAtomic(storyPath, JSON.stringify(story, null, 4), 'utf8');
+                privateSourceId = storyId;
+            }
+
             const launchId = crypto.randomUUID();
             db.prepare(`
                 INSERT INTO launch_events (id, work_id, version_id, user_handle, private_source_id, created_at)
                 VALUES (?, ?, ?, ?, ?, ?)
-            `).run(launchId, work.id, version.id, request.user.profile.handle, reusable.privateSourceId, nowIso());
+            `).run(launchId, work.id, version.id, request.user.profile.handle, privateSourceId, nowIso());
             journal.commit();
-            return response.status(201).json({
-                launchId,
-                type: work.type,
-                avatar,
-                story: reusable.story,
-                installedMods: [],
-                reused: true,
-            });
+            return response.status(201).json({ launchId, type: work.type, avatar, story, installedMods, reused: false });
+        } catch (error) {
+            try {
+                journal.rollback();
+            } catch (rollbackError) {
+                console.error('AIBAR launch rollback failed:', rollbackError);
+            }
+            console.error('AIBAR launch failed:', error);
+            return response.status(publicErrorStatus(error)).json({ error: publicError(error, '请求处理失败') });
         }
-
-        journal.captureDirectory(request.user.directories.characters);
-        fs.mkdirSync(request.user.directories.characters, { recursive: true });
-        const characterBase = uniqueName(request.user.directories.characters, version.title, '.png');
-        const avatar = `${characterBase}.png`;
-        const characterPath = path.join(request.user.directories.characters, avatar);
-        journal.captureFile(characterPath);
-        fs.copyFileSync(resolveCommunityAsset(version.asset_path), characterPath);
-        if (request.user.directories.thumbnailsAvatar) {
-            const thumbnailPath = path.join(request.user.directories.thumbnailsAvatar, avatar);
-            journal.captureFile(thumbnailPath);
-            const thumbnail = await generateThumbnail(request.user.directories, 'avatar', avatar);
-            if (!thumbnail.path) console.warn(`AIBAR failed to pre-generate private avatar thumbnail for ${avatar}`);
-        }
-        const chatDirectory = path.join(request.user.directories.chats, characterBase);
-        journal.captureDirectory(chatDirectory);
-        fs.mkdirSync(chatDirectory, { recursive: true });
-
-        let story = null;
-        let installedMods = [];
-        let privateSourceId = avatar;
-        if (work.type === 'story') {
-            const storiesDirectory = path.resolve(request.user.directories.root, 'aibar', 'stories');
-            journal.captureDirectory(storiesDirectory);
-            fs.mkdirSync(storiesDirectory, { recursive: true });
-            const storyId = crypto.randomUUID();
-            const copiedAt = nowIso();
-            const installed = await withUserLock(
-                request.user?.profile?.handle,
-                () => installStoryDependencies(request, snapshot.dependencies, snapshot.story, journal),
-            );
-            installedMods = installed.installedMods;
-            const cover = await withUserLock(
-                request.user?.profile?.handle,
-                () => copyStoryCover(request, version, storyId, journal),
-            );
-            const sharedModelId = String(snapshot.story?.modelProfileId || '');
-            const sharedModel = sharedModelId
-                ? db.prepare('SELECT id FROM shared_models WHERE id = ? AND enabled = 1').get(sharedModelId)
-                : null;
-            story = {
-                ...snapshot.story,
-                id: storyId,
-                characterAvatar: avatar,
-                ...cover,
-                world: installed.world,
-                modIds: installed.modIds,
-                modelProfileId: sharedModel?.id || '',
-                createdAt: copiedAt,
-                updatedAt: copiedAt,
-                sourceCommunityWorkId: work.id,
-                sourceCommunityVersionId: version.id,
-            };
-            const storyPath = path.join(storiesDirectory, `${storyId}.json`);
-            journal.captureFile(storyPath);
-            writeFileSyncAtomic(storyPath, JSON.stringify(story, null, 4), 'utf8');
-            privateSourceId = storyId;
-        }
-
-        const launchId = crypto.randomUUID();
-        db.prepare(`
-            INSERT INTO launch_events (id, work_id, version_id, user_handle, private_source_id, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-        `).run(launchId, work.id, version.id, request.user.profile.handle, privateSourceId, nowIso());
-        journal.commit();
-        return response.status(201).json({ launchId, type: work.type, avatar, story, installedMods, reused: false });
-    } catch (error) {
-        try {
-            journal.rollback();
-        } catch (rollbackError) {
-            console.error('AIBAR launch rollback failed:', rollbackError);
-        }
-        console.error('AIBAR launch failed:', error);
-        return response.status(publicErrorStatus(error)).json({ error: publicError(error, '请求处理失败') });
-    }
+    });
 });
 
 router.post('/works/launch-complete', (request, response) => {

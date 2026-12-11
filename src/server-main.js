@@ -317,7 +317,7 @@ app.use(multer({
     limits: {
         fileSize: 64 * 1024 * 1024,
         files: 1,
-        fieldSize: 16 * 1024 * 1024,
+        fieldSize: 32 * 1024 * 1024,
     },
 }).single('avatar'));
 app.use((req, res, next) => {
@@ -368,7 +368,6 @@ async function preSetupTasks() {
     const directories = await getUserDirectoriesList();
     await migrateGroupChatsMetadataFormat(directories);
     await checkForNewContent(directories);
-    await diskCache.verify(directories);
     migrateFlatSecrets(directories);
     cleanUploads();
     migrateAccessLog();

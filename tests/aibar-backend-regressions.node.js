@@ -748,7 +748,7 @@ test('legacyProviderGuard blocks ordinary users and permits administrators', () 
 });
 
 test('every legacy provider route registers its guard before the upstream router', async () => {
-    const { AIBAR_LEGACY_PROVIDER_ROUTES } = await import('../src/aibar-guards.js');
+    const { AIBAR_LEGACY_PROVIDER_ROUTES, extensionsGuard } = await import('../src/aibar-guards.js');
     const { requireAdminMiddleware } = await import('../src/users.js');
     const mounts = [];
     const fakeApp = {
@@ -765,6 +765,9 @@ test('every legacy provider route registers its guard before the upstream router
         assert.ok(routeMounts.length >= 2, `${route} must mount both the guard and the upstream router`);
         assert.ok(routeMounts[0].includes(legacyProviderGuard), `${route} must be guarded before its router`);
     }
+    const extensionsMounts = mounts.filter(mount => mount[0] === '/api/extensions');
+    assert.ok(extensionsMounts.length >= 2, '/api/extensions must mount both extensionsGuard and the upstream router');
+    assert.ok(extensionsMounts[0].includes(extensionsGuard), '/api/extensions must be guarded by extensionsGuard before its router');
     const secretsMounts = mounts.filter(mount => mount[0] === '/api/secrets');
     assert.ok(secretsMounts.length >= 2, '/api/secrets must mount both the admin guard and the upstream router');
     assert.ok(secretsMounts[0].includes(requireAdminMiddleware), '/api/secrets must require an administrator');
@@ -1721,8 +1724,10 @@ test('manual Discord publication creates one public work and deduplicates by ser
         authorName: 'Discord Author',
         tags: ['中文', '剧情'],
     };
-    const sourceBytes = fs.readFileSync(path.join(directories.characters, characterAvatar));
-    const trustedHash = crypto.createHash('sha256').update(sourceBytes).digest('hex');
+    const { parse: parseCard } = await import('../src/character-card-parser.js');
+    const { characterContentHash } = await import('../src/aibar-character-summary.js');
+    const parsedCard = JSON.parse(await parseCard(path.join(directories.characters, characterAvatar), 'png'));
+    const trustedHash = `content:${characterContentHash(parsedCard)}`;
 
     const firstPublish = await invokeRoute(publishDiscordWork, {
         sourceId: characterAvatar,
@@ -2061,7 +2066,7 @@ test('expensive AIBAR routes are mounted behind per-user rate limiters', () => {
     }
 });
 
-test('the story list skips corrupt files, strips oversized covers, and caps at 200 items', async () => {
+test('the story list skips corrupt files, strips oversized covers, and caps at 500 items', async () => {
     const storiesDirectory = path.join(userRoot, 'aibar', 'stories');
     fs.writeFileSync(path.join(storiesDirectory, 'corrupt-story.json'), '{ not json', 'utf8');
     fs.writeFileSync(path.join(storiesDirectory, 'big-cover-story.json'), JSON.stringify({
@@ -2078,7 +2083,7 @@ test('the story list skips corrupt files, strips oversized covers, and caps at 2
     assert.equal(listed.body.find(story => story.id === 'big-cover-story').coverImage, '', 'oversized covers must be stripped');
     assert.equal(listed.body.some(story => story.id === 'valid-mod-story'), true, 'valid stories must still be listed');
 
-    for (let index = 0; index < 210; index += 1) {
+    for (let index = 0; index < 510; index += 1) {
         fs.writeFileSync(
             path.join(storiesDirectory, `bulk-story-${index}.json`),
             JSON.stringify({ id: `bulk-story-${index}`, title: 'Bulk', characterAvatar }),
@@ -2087,7 +2092,10 @@ test('the story list skips corrupt files, strips oversized covers, and caps at 2
     }
     const capped = await suppressExpectedErrors(() => invokeRoute(listStories, {}));
     assert.equal(capped.status, 200);
-    assert.equal(capped.body.length, 200);
+    assert.equal(capped.body.length, 500);
+    for (let index = 0; index < 510; index += 1) {
+        fs.rmSync(path.join(storiesDirectory, `bulk-story-${index}.json`), { force: true });
+    }
 });
 
 test('shared generation rejects oversized or malformed message payloads', async () => {
@@ -2859,11 +2867,11 @@ test('AIBAR settings save shallow-merges the aibar key and leaves other top-leve
     );
 });
 
-test('a fresh community database lands on user_version 4 and replays from 0 without data loss', () => {
+test('a fresh community database lands on user_version 5 and replays from 0 without data loss', () => {
     const databasePath = path.join(testRoot, 'user-version-cursor.sqlite');
     let db = createCommunityDatabase(databasePath);
     try {
-        assert.equal(Number(db.pragma('user_version', { simple: true })), 4);
+        assert.equal(Number(db.pragma('user_version', { simple: true })), 5);
         db.prepare(`
             INSERT INTO invites (id, code_hash, label, created_by, max_uses, created_at)
             VALUES ('cursor-invite', 'cursor-hash', '', 'admin', 10, ?)
@@ -2887,8 +2895,8 @@ test('a fresh community database lands on user_version 4 and replays from 0 with
 
     db = createCommunityDatabase(databasePath);
     try {
-        // 迁移重放必须幂等：游标回到 4，数据一行不丢、状态不变。
-        assert.equal(Number(db.pragma('user_version', { simple: true })), 4);
+        // 迁移重放必须幂等：游标回到 5，数据一行不丢、状态不变。
+        assert.equal(Number(db.pragma('user_version', { simple: true })), 5);
         assert.equal(
             db.prepare('SELECT status FROM registration_requests WHERE id = ?').get('cursor-registration').status,
             'pending',
@@ -3381,10 +3389,19 @@ test('community launches reuse an existing private copy for the same work versio
     assert.equal(recoveredChar.body.reused, false);
     assert.equal(fs.existsSync(path.join(testerDirs.characters, recoveredChar.body.avatar)), true);
 
-    // Publishing v2 produces a new private copy instead of reusing v1.
+    // Publishing an upgraded v2 card produces a new private copy instead of reusing v1.
+    const { read: readPngCard, write: writePngCard } = await import('../src/character-card-parser.js');
+    const rawV1Png = fs.readFileSync(path.join(directories.characters, characterAvatar));
+    const upgradedCardObj = JSON.parse(readPngCard(rawV1Png));
+    upgradedCardObj.data = { ...upgradedCardObj.data, character_version: '2.0-upgraded' };
+    const upgradedSourceAvatar = 'story-character-v2-upgraded.png';
+    fs.writeFileSync(
+        path.join(directories.characters, upgradedSourceAvatar),
+        writePngCard(rawV1Png, JSON.stringify(upgradedCardObj)),
+    );
     const publishedCharV2 = await invokeRoute(publishWork, {
         sourceType: 'character',
-        sourceId: characterAvatar,
+        sourceId: upgradedSourceAvatar,
         workId: publishedChar.body.id,
         title: 'Reusable Community Character',
         versionNote: 'v2 update',
@@ -4127,4 +4144,794 @@ test('/api/characters/all supports explicit shallow mode regardless of config.ya
     assert.equal(Array.isArray(recoveredPayload), true);
     assert.equal(recoveredPayload.length, 2);
     assert.equal(recoveredPayload.every(item => item.shallow === true), true);
+});
+
+test('extensionsGuard permits authenticated GET /api/extensions/discover for ordinary users and blocks mutation subroutes', async (context) => {
+    const { default: express } = await import('express');
+    const { extensionsGuard } = await import('../src/aibar-guards.js');
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+        const role = req.headers['x-role'];
+        if (role === 'user') {
+            req.user = { profile: { handle: 'member', admin: false } };
+        } else if (role === 'admin') {
+            req.user = { profile: { handle: 'admin', admin: true } };
+        }
+        next();
+    });
+    app.use('/api/extensions', extensionsGuard);
+    app.get('/api/extensions/discover', (_req, res) => res.status(200).json([{ type: 'system', name: 'regex' }]));
+    app.post('/api/extensions/install', (_req, res) => res.status(200).json({ installed: true }));
+    app.post('/api/extensions/delete', (_req, res) => res.status(200).json({ deleted: true }));
+    app.post('/api/extensions/update', (_req, res) => res.status(200).json({ updated: true }));
+
+    const server = http.createServer(app);
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    context.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    // Ordinary authenticated user: GET /discover (and trailing slash) -> 200
+    for (const suffix of ['/discover', '/discover/']) {
+        const res = await fetch(`${base}/api/extensions${suffix}`, { headers: { 'x-role': 'user' } });
+        assert.equal(res.status, 200);
+        const json = await res.json();
+        assert.equal(json[0].name, 'regex');
+    }
+
+    // Unauthenticated GET /discover -> 403
+    const anonDiscover = await fetch(`${base}/api/extensions/discover`);
+    assert.equal(anonDiscover.status, 403);
+
+    // Ordinary user POST /install, POST /delete, POST /update -> 403
+    for (const sub of ['/install', '/delete', '/update']) {
+        const blocked = await fetch(`${base}/api/extensions${sub}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-role': 'user' },
+            body: '{}',
+        });
+        assert.equal(blocked.status, 403, sub);
+        const body = await blocked.json();
+        assert.equal(body.error, '当前页面请使用 AIBAR 管理员提供的模型服务');
+    }
+
+    // Administrator POST /install & POST /delete -> 200
+    for (const sub of ['/install', '/delete']) {
+        const allowed = await fetch(`${base}/api/extensions${sub}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-role': 'admin' },
+            body: '{}',
+        });
+        assert.equal(allowed.status, 200, sub);
+    }
+});
+
+test('single-card multi-session aggregation and zero-data-loss card deduplication merge chats, stories, and launch_events', async () => {
+    const { write } = await import('../src/character-card-parser.js');
+    const sessionsHandler = getRouteHandler(aibarRouter, '/characters/sessions');
+    const dedupHandler = getRouteHandler(aibarRouter, '/characters/deduplicate');
+    const listUserStories = getRouteHandler(aibarRouter, '/stories/list');
+    const storageSummaryHandler = getGetRouteHandler(aibarRouter, '/storage/summary');
+
+    const root = fs.mkdtempSync(path.join(testRoot, 'dedup-sessions-'));
+    const userDirs = {
+        root,
+        characters: path.join(root, 'characters'),
+        chats: path.join(root, 'chats'),
+        thumbnailsAvatar: path.join(root, 'thumbnails', 'avatar'),
+        worlds: path.join(root, 'worlds'),
+    };
+    for (const dir of [
+        userDirs.root,
+        userDirs.characters,
+        userDirs.chats,
+        userDirs.thumbnailsAvatar,
+        userDirs.worlds,
+        path.join(root, 'aibar', 'stories'),
+        path.join(root, 'aibar', 'images'),
+    ]) {
+        fs.mkdirSync(dir, { recursive: true });
+    }
+    const profile = { handle: 'dedup-user', name: 'Dedup User', admin: false };
+    const basePng = fs.readFileSync(path.resolve('default/content/default_Seraphina.png'));
+
+    const makeHeroine = (fav = false) => ({
+        spec: 'chara_card_v2',
+        spec_version: '2.0',
+        fav,
+        data: {
+            name: 'Heroine',
+            description: 'Unified multi-session heroine',
+            personality: 'calm',
+            scenario: 'harbor',
+            first_mes: 'Welcome back!',
+            mes_example: '',
+            tags: ['adventure'],
+            extensions: { fav },
+        },
+    });
+    const otherCard = {
+        spec: 'chara_card_v2',
+        spec_version: '2.0',
+        data: {
+            name: 'Other',
+            description: 'Different character',
+            personality: '',
+            scenario: '',
+            first_mes: 'Hello',
+            mes_example: '',
+            tags: [],
+            extensions: { fav: false },
+        },
+    };
+
+    // Write 3 copies of Heroine (clean filename 'Heroine.png', suffixed 'Heroine-2.png', hash-tagged 'Heroine [1a2b3c4d].png') + 1 unrelated card
+    fs.writeFileSync(path.join(userDirs.characters, 'Heroine-2.png'), write(basePng, JSON.stringify(makeHeroine(false))));
+    fs.writeFileSync(path.join(userDirs.characters, 'Heroine [1a2b3c4d].png'), write(basePng, JSON.stringify(makeHeroine(false))));
+    fs.writeFileSync(path.join(userDirs.characters, 'Heroine.png'), write(basePng, JSON.stringify(makeHeroine(false))));
+    fs.writeFileSync(path.join(userDirs.characters, 'Other.png'), write(basePng, JSON.stringify(otherCard)));
+
+    // Populate chats across all 3 copies, including an identical collision and a non-identical collision
+    fs.mkdirSync(path.join(userDirs.chats, 'Heroine'), { recursive: true });
+    fs.mkdirSync(path.join(userDirs.chats, 'Heroine-2'), { recursive: true });
+    fs.mkdirSync(path.join(userDirs.chats, 'Heroine [1a2b3c4d]'), { recursive: true });
+    fs.mkdirSync(path.join(userDirs.chats, 'Other'), { recursive: true });
+
+    const identicalJsonl = '{"chat_metadata":{}}\n{"name":"Heroine","is_user":false,"send_date":"2026-05-01T10:00:00.000Z","mes":"Identical message"}\n';
+    fs.writeFileSync(path.join(userDirs.chats, 'Heroine', 'same.jsonl'), identicalJsonl);
+    fs.writeFileSync(path.join(userDirs.chats, 'Heroine-2', 'same.jsonl'), identicalJsonl);
+
+    fs.writeFileSync(
+        path.join(userDirs.chats, 'Heroine', 'main.jsonl'),
+        '{"chat_metadata":{}}\n{"name":"Heroine","is_user":false,"send_date":"2026-05-02T10:00:00.000Z","mes":"Primary branch chat"}\n',
+    );
+    fs.writeFileSync(
+        path.join(userDirs.chats, 'Heroine-2', 'main.jsonl'),
+        `{"chat_metadata":{}}\n{"name":"Heroine","is_user":false,"send_date":"2026-05-04T10:00:00.000Z","mes":"${'Dup colliding branch '.repeat(12)}"}\n`,
+    );
+    fs.writeFileSync(
+        path.join(userDirs.chats, 'Heroine [1a2b3c4d]', 'branch-b.jsonl'),
+        '{"chat_metadata":{}}\n{"name":"Heroine","is_user":false,"send_date":"2026-05-03@09h30m00s000ms","mes":"Third copy branch"}\n',
+    );
+    fs.writeFileSync(
+        path.join(userDirs.chats, 'Other', 'other-chat.jsonl'),
+        '{"chat_metadata":{}}\n{"name":"Other","is_user":false,"send_date":"2026-05-05T10:00:00.000Z","mes":"Unrelated chat"}\n',
+    );
+
+    // 1. /characters/sessions aggregates all 5 sessions across the 3 identical copies, sorted by last_mes DESC, excluding Other.png
+    const sessionsRes = await invokeRoute(sessionsHandler, { avatar: 'Heroine-2.png' }, profile, { userDirectories: userDirs });
+    assert.equal(sessionsRes.status, 200);
+    assert.equal(sessionsRes.body.sessions.length, 5);
+    assert.equal(sessionsRes.body.sessions.some(s => s.avatar === 'Other.png'), false);
+    assert.equal(sessionsRes.body.sessions[0].avatar, 'Heroine-2.png');
+    assert.equal(sessionsRes.body.sessions[0].file_id, 'main');
+    assert.ok(sessionsRes.body.sessions[0].mes.length <= 160);
+    assert.equal(sessionsRes.body.sessions[1].avatar, 'Heroine [1a2b3c4d].png');
+    assert.equal(sessionsRes.body.sessions[1].file_id, 'branch-b');
+
+    // 2. Story and launch_event pointing to duplicate avatars
+    const storyPath = path.join(root, 'aibar', 'stories', 'dup-bound-story.json');
+    fs.writeFileSync(storyPath, JSON.stringify({
+        id: 'dup-bound-story',
+        title: 'Dup Story',
+        characterAvatar: 'Heroine-2.png',
+        updatedAt: '2026-05-04T00:00:00.000Z',
+    }, null, 4));
+    // Warm storySummaryCache before deduplicating to verify cache eviction
+    const preStories = await invokeRoute(listUserStories, {}, profile, { userDirectories: userDirs });
+    assert.equal(preStories.body[0].characterAvatar, 'Heroine-2.png');
+
+    const db = getCommunityDb();
+    const published = await invokeRoute(publishWork, {
+        sourceType: 'character',
+        sourceId: characterAvatar,
+        title: 'Dedup Launch Event Fixture',
+    });
+    const launchId = crypto.randomUUID();
+    db.prepare(`
+        INSERT INTO launch_events (id, work_id, version_id, user_handle, private_source_id, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+    `).run(launchId, published.body.id, published.body.latestVersionId, profile.handle, 'Heroine [1a2b3c4d].png', new Date().toISOString());
+
+    // 3. Storage summary accurately reports duplicateGroups, redundantCharacterFiles, and reclaimableBytes before dedup
+    const preStorage = await invokeRoute(storageSummaryHandler, undefined, profile, { userDirectories: userDirs });
+    assert.equal(preStorage.status, 200);
+    assert.equal(preStorage.body.characters.count, 4);
+    assert.equal(preStorage.body.chats.count, 6);
+    assert.equal(preStorage.body.stories.count, 1);
+    assert.equal(preStorage.body.duplicateGroups, 1);
+    assert.equal(preStorage.body.redundantCharacterFiles, 2);
+    assert.ok(preStorage.body.reclaimableBytes > 0);
+
+    // 4. dryRun: true previews primary election ('Heroine.png' clean stem wins) without deleting or moving files
+    const dryRes = await invokeRoute(dedupHandler, { dryRun: true }, profile, { userDirectories: userDirs });
+    assert.equal(dryRes.status, 200);
+    assert.equal(dryRes.body.dryRun, true);
+    assert.equal(dryRes.body.duplicateGroups, 1);
+    assert.equal(dryRes.body.redundantFiles, 2);
+    assert.equal(dryRes.body.reclaimedBytes, preStorage.body.reclaimableBytes);
+    assert.equal(dryRes.body.groups[0].primaryAvatar, 'Heroine.png');
+    assert.equal(dryRes.body.groups[0].chatCountToMigrate, 3);
+    assert.equal(fs.existsSync(path.join(userDirs.characters, 'Heroine-2.png')), true);
+
+    // 5. Execute deduplication (dryRun: false)
+    const execRes = await invokeRoute(dedupHandler, { dryRun: false }, profile, { userDirectories: userDirs });
+    assert.equal(execRes.status, 200);
+    assert.equal(execRes.body.dryRun, false);
+    assert.equal(execRes.body.duplicateGroups, 1);
+    assert.equal(execRes.body.redundantFiles, 2);
+    assert.equal(execRes.body.migratedChats, 2); // branch-b moved + colliding main moved to main (合并-1).jsonl; identical same.jsonl deduplicated
+    assert.equal(execRes.body.updatedStories, 1);
+
+    assert.deepEqual(
+        fs.readdirSync(userDirs.characters).filter(f => f.endsWith('.png')).sort(),
+        ['Heroine.png', 'Other.png'],
+    );
+    assert.deepEqual(
+        fs.readdirSync(path.join(userDirs.chats, 'Heroine')).sort(),
+        ['branch-b.jsonl', 'main (合并-1).jsonl', 'main.jsonl', 'same.jsonl'],
+    );
+    assert.equal(fs.existsSync(path.join(userDirs.chats, 'Heroine-2')), false);
+    assert.equal(fs.existsSync(path.join(userDirs.chats, 'Heroine [1a2b3c4d]')), false);
+
+    // Story JSON + storySummaryCache + launch_events updated to primaryAvatar
+    const postStories = await invokeRoute(listUserStories, {}, profile, { userDirectories: userDirs });
+    assert.equal(postStories.body[0].characterAvatar, 'Heroine.png');
+    const updatedLaunch = db.prepare('SELECT private_source_id FROM launch_events WHERE id = ?').get(launchId);
+    assert.equal(updatedLaunch.private_source_id, 'Heroine.png');
+});
+
+test('/works/launch reuses existing private character by content_hash without parsing payload_json or creating -2.png, and /api/characters/import supports dedupe_by_hash', async () => {
+    const { write } = await import('../src/character-card-parser.js');
+    const importCharacter = getRouteHandler(charactersRouter, '/import');
+    const basePng = fs.readFileSync(path.resolve('default/content/default_Seraphina.png'));
+
+    const customCard = {
+        spec: 'chara_card_v2',
+        spec_version: '2.0',
+        data: {
+            name: 'ZeroDupHero',
+            description: 'Zero duplicate launch and import test',
+            personality: '',
+            scenario: '',
+            first_mes: 'Greetings!',
+            mes_example: '',
+            tags: ['dedup'],
+            extensions: { fav: false },
+        },
+    };
+    const authorCardName = 'zero-dup-source.png';
+    const encodedCardPng = write(basePng, JSON.stringify(customCard));
+    fs.writeFileSync(path.join(directories.characters, authorCardName), encodedCardPng);
+
+    const published = await invokeRoute(publishWork, {
+        sourceType: 'character',
+        sourceId: authorCardName,
+        title: 'ZeroDupHero',
+    });
+    assert.equal(published.status, 201);
+
+    // Poison payload_json on this character work version to prove /works/launch never reads or JSON.parses payload_json for character works
+    getCommunityDb()
+        .prepare('UPDATE work_versions SET payload_json = ? WHERE id = ?')
+        .run('{corrupted-unparseable-payload', published.body.latestVersionId);
+
+    const playerRoot = fs.mkdtempSync(path.join(testRoot, 'hash-reuse-player-'));
+    const playerDirs = {
+        root: playerRoot,
+        characters: path.join(playerRoot, 'characters'),
+        chats: path.join(playerRoot, 'chats'),
+        thumbnailsAvatar: path.join(playerRoot, 'thumbnails', 'avatar'),
+        worlds: path.join(playerRoot, 'worlds'),
+    };
+    for (const dir of Object.values(playerDirs)) fs.mkdirSync(dir, { recursive: true });
+    const player = { handle: 'hash-reuse-player', name: 'Hash Reuse Player', admin: false };
+
+    // Pre-existing private copy under a custom filename with no prior launch_events row
+    fs.writeFileSync(path.join(playerDirs.characters, 'MyExistingZeroDup.png'), encodedCardPng);
+
+    const [launchA, launchB] = await Promise.all([
+        invokeRoute(launchWork, { id: published.body.id }, player, { userDirectories: playerDirs }),
+        invokeRoute(launchWork, { id: published.body.id }, player, { userDirectories: playerDirs }),
+    ]);
+    assert.equal(launchA.status, 201);
+    assert.equal(launchB.status, 201);
+    assert.equal(launchA.body.reused, true);
+    assert.equal(launchB.body.reused, true);
+    assert.equal(launchA.body.avatar, 'MyExistingZeroDup.png');
+    assert.equal(launchB.body.avatar, 'MyExistingZeroDup.png');
+    assert.deepEqual(fs.readdirSync(playerDirs.characters).filter(f => f.endsWith('.png')), ['MyExistingZeroDup.png']);
+
+    // /api/characters/import with dedupe_by_hash: 'true' reuses MyExistingZeroDup without creating a duplicate PNG
+    const uploadTmp = path.join(testRoot, `import-dedupe-${crypto.randomUUID()}.png`);
+    fs.writeFileSync(uploadTmp, encodedCardPng);
+    const importRes = await invokeRoute(
+        importCharacter,
+        { file_type: 'png', dedupe_by_hash: 'true' },
+        player,
+        {
+            userDirectories: playerDirs,
+            file: { destination: path.dirname(uploadTmp), filename: path.basename(uploadTmp) },
+        },
+    );
+    assert.equal(importRes.status, 200);
+    assert.deepEqual(importRes.body, { file_name: 'MyExistingZeroDup', reused: true });
+    assert.equal(fs.existsSync(uploadTmp), false);
+    assert.deepEqual(fs.readdirSync(playerDirs.characters).filter(f => f.endsWith('.png')), ['MyExistingZeroDup.png']);
+});
+
+test('Discord publish cleanupStagedSource removes staged PNGs and batch raw-byte SHA-256 deduplicates before re-encoding', async () => {
+    const { write } = await import('../src/character-card-parser.js');
+    const basePng = fs.readFileSync(path.resolve('default/content/default_Seraphina.png'));
+    const stagedCard = {
+        spec: 'chara_card_v2',
+        spec_version: '2.0',
+        create_date: '2026-01-01T00:00:00.000Z',
+        data: {
+            name: 'DiscordStagedCard',
+            description: 'Discord staged cleanup and content-hash dedup fixture',
+            personality: '',
+            scenario: '',
+            first_mes: 'Hello from Discord!',
+            mes_example: '',
+            tags: ['discord'],
+            extensions: { fav: false },
+        },
+    };
+
+    const stagedOne = 'discord-staged-1.png';
+    fs.writeFileSync(path.join(directories.characters, stagedOne), write(basePng, JSON.stringify(stagedCard)));
+    const sourceA = {
+        guildId: DISCORD_TEST_GUILD_ID,
+        channelId: '1478601254312874024',
+        threadId: '1478612237869519801',
+        cardId: '1478612237869519801',
+        sourceUrl: `https://discord.com/channels/${DISCORD_TEST_GUILD_ID}/1478612237869519801`,
+        title: 'Discord Staged Cleanup Card',
+        authorName: 'Author',
+        tags: ['中文'],
+    };
+    const pub1 = await invokeRoute(publishDiscordWork, {
+        sourceId: stagedOne,
+        source: sourceA,
+        cleanupStagedSource: true,
+    });
+    assert.equal(pub1.status, 201);
+    assert.equal(pub1.body.status, 'published');
+    assert.equal(fs.existsSync(path.join(directories.characters, stagedOne)), false);
+
+    // Re-imported copy with mutated create_date/chat produces different file bytes but identical content_hash -> duplicate + cleaned up
+    const reencodedCard = { ...stagedCard, create_date: '2026-09-09T12:34:56.789Z', chat: 'DiscordStagedCard - new chat' };
+    const stagedTwo = 'discord-staged-2.png';
+    fs.writeFileSync(path.join(directories.characters, stagedTwo), write(basePng, JSON.stringify(reencodedCard)));
+    const pub2 = await invokeRoute(publishDiscordWork, {
+        sourceId: stagedTwo,
+        source: {
+            ...sourceA,
+            threadId: '1478612237869519802',
+            cardId: '1478612237869519802',
+            sourceUrl: `https://discord.com/channels/${DISCORD_TEST_GUILD_ID}/1478612237869519802`,
+        },
+        cleanupStagedSource: true,
+    });
+    assert.equal(pub2.status, 200);
+    assert.equal(pub2.body.status, 'duplicate');
+    assert.equal(pub2.body.work.id, pub1.body.work.id);
+    assert.equal(fs.existsSync(path.join(directories.characters, stagedTwo)), false);
+
+    // Batch raw-byte SHA-256 pre-check deduplicates before importCharacterBuffer re-encodes
+    const batchCard = {
+        ...stagedCard,
+        data: { ...stagedCard.data, name: 'DiscordBatchRawShaCard', description: 'Unique batch raw sha card' },
+    };
+    const rawAttachmentBytes = write(basePng, JSON.stringify(batchCard));
+    const rawSha = crypto.createHash('sha256').update(rawAttachmentBytes).digest('hex');
+
+    const { importCharacterBuffer } = await import('../src/endpoints/characters.js');
+    const stagedBatchName = await importCharacterBuffer(rawAttachmentBytes, 'png', { user: { profile: { handle: 'admin', admin: true }, directories } });
+    // Simulate first batch publish persisting rawFileSha256 via publish-discord-batch logic
+    const db = getCommunityDb();
+    const batchSource = {
+        guildId: DISCORD_TEST_GUILD_ID,
+        channelId: '1478601254312874024',
+        threadId: '1478612237869519803',
+        cardId: '1478612237869519803',
+        sourceUrl: `https://discord.com/channels/${DISCORD_TEST_GUILD_ID}/1478612237869519803`,
+        title: 'Discord Batch Raw SHA Card',
+        authorName: 'Batch Author',
+        tags: ['批量'],
+    };
+    const batchPub = await invokeRoute(publishDiscordWork, {
+        sourceId: `${stagedBatchName}.png`,
+        source: batchSource,
+        cleanupStagedSource: true,
+    });
+    assert.equal(batchPub.status, 201);
+    db.prepare('UPDATE work_versions SET external_sha256 = ? WHERE id = ?').run(rawSha, batchPub.body.versionId);
+    const preHit = db.prepare(`
+        SELECT w.id AS work_id, v.id AS version_id
+        FROM work_versions v
+        JOIN works w ON w.id = v.work_id
+        WHERE w.type = 'character' AND w.status = 'published' AND v.external_sha256 = ?
+        LIMIT 1
+    `).get(rawSha);
+    assert.equal(preHit.work_id, batchPub.body.work.id);
+    assert.equal(fs.existsSync(path.join(directories.characters, `${stagedBatchName}.png`)), false);
+});
+
+test('migration v5 backfills bounded preview_json, /works/get avoids payload_json, and /works/list + /works/tags support tag search and deterministic pagination', async () => {
+    const listTags = getRouteHandler(communityRouter, '/works/tags');
+    const dbPath = path.join(testRoot, 'migration-v5-preview.sqlite');
+    const rawDb = new Database(dbPath);
+    try {
+        // Seed a v4 schema without preview_json
+        rawDb.exec(`
+            CREATE TABLE works (
+                id TEXT PRIMARY KEY,
+                type TEXT NOT NULL,
+                author_handle TEXT NOT NULL,
+                author_name TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                latest_version_id TEXT,
+                status TEXT NOT NULL DEFAULT 'published',
+                published_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE work_versions (
+                id TEXT PRIMARY KEY,
+                work_id TEXT NOT NULL,
+                version_number INTEGER NOT NULL,
+                version_note TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                payload_json TEXT NOT NULL,
+                asset_path TEXT NOT NULL,
+                cover_path TEXT NOT NULL,
+                external_sha256 TEXT,
+                external_thread_key TEXT,
+                created_at TEXT NOT NULL
+            );
+        `);
+        const now = new Date().toISOString();
+        rawDb.prepare('INSERT INTO works VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+            'legacy-w1', 'character', 'admin', 'Admin', 'Legacy Card', '', 'legacy-v1', 'published', now, now,
+        );
+        rawDb.prepare('INSERT INTO work_versions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+            'legacy-v1',
+            'legacy-w1',
+            1,
+            '',
+            'Legacy Card',
+            '',
+            JSON.stringify({
+                sourceType: 'character',
+                character: {
+                    data: {
+                        name: 'Legacy Hero',
+                        first_mes: '开场'.repeat(1200),
+                        scenario: '场景'.repeat(1200),
+                        description: '描述'.repeat(1200),
+                        alternate_greetings: ['A', 'B'],
+                    },
+                },
+            }),
+            'works/legacy-w1/legacy-v1/character.png',
+            'works/legacy-w1/legacy-v1/character.png',
+            null,
+            null,
+            now,
+        );
+        rawDb.pragma('user_version = 4');
+    } finally {
+        rawDb.close();
+    }
+
+    const migratedDb = createCommunityDatabase(dbPath);
+    try {
+        assert.equal(Number(migratedDb.pragma('user_version', { simple: true })), 5);
+        const row = migratedDb.prepare('SELECT preview_json FROM work_versions WHERE id = ?').get('legacy-v1');
+        assert.ok(row.preview_json);
+        assert.ok(Buffer.byteLength(row.preview_json, 'utf8') <= 4096);
+        const parsedPreview = JSON.parse(row.preview_json);
+        assert.equal(parsedPreview.characterName, 'Legacy Hero');
+        assert.equal(parsedPreview.alternateGreetingCount, 2);
+    } finally {
+        migratedDb.close();
+    }
+
+    // Newly published work writes preview_json and /works/get reads preview_json without touching payload_json
+    const uniqueTag = '赛博朋克专属检索标签';
+    const pubA = await invokeRoute(publishWork, {
+        sourceType: 'character',
+        sourceId: characterAvatar,
+        title: 'Deterministic Tie Work A',
+        tags: [uniqueTag, '共用排序标签'],
+    });
+    const pubB = await invokeRoute(publishWork, {
+        sourceType: 'character',
+        sourceId: characterAvatar,
+        title: 'Deterministic Tie Work B',
+        tags: ['共用排序标签'],
+    });
+    const pubC = await invokeRoute(publishWork, {
+        sourceType: 'character',
+        sourceId: characterAvatar,
+        title: 'Deterministic Tie Work C',
+        tags: ['共用排序标签'],
+    });
+    assert.equal(pubA.status, 201);
+    assert.equal(pubB.status, 201);
+    assert.equal(pubC.status, 201);
+
+    // Force identical timestamps so ORDER BY tie-breaker (ranked.id DESC) decides pagination deterministically
+    const tiedTs = '2026-10-10T10:10:10.000Z';
+    const db = getCommunityDb();
+    for (const id of [pubA.body.id, pubB.body.id, pubC.body.id]) {
+        db.prepare('UPDATE works SET published_at = ?, updated_at = ? WHERE id = ?').run(tiedTs, tiedTs, id);
+    }
+
+    // Corrupt payload_json on pubA: /works/get must still succeed from preview_json!
+    db.prepare('UPDATE work_versions SET payload_json = ? WHERE id = ?').run('{broken', pubA.body.latestVersionId);
+    const detail = await invokeRoute(getWork, { id: pubA.body.id });
+    assert.equal(detail.status, 200);
+    assert.ok(detail.body.preview.characterName);
+
+    // Tag search in /works/list matches work via work_tags even when title/summary do not contain the tag text
+    const searchByTag = await invokeRoute(listWorks, { search: '赛博朋克专属' });
+    assert.equal(searchByTag.status, 200);
+    assert.deepEqual(searchByTag.body.works.map(w => w.id), [pubA.body.id]);
+
+    // Deterministic pagination across tied timestamps
+    for (const ranking of ['recommended', 'recent', 'all', 'daily']) {
+        const p1 = await invokeRoute(listWorks, { tag: '共用排序标签', ranking, page: 1, pageSize: 2 });
+        const p2 = await invokeRoute(listWorks, { tag: '共用排序标签', ranking, page: 2, pageSize: 2 });
+        const combined = [...p1.body.works.map(w => w.id), ...p2.body.works.map(w => w.id)];
+        assert.equal(combined.length, 3, ranking);
+        assert.equal(new Set(combined).size, 3, `no duplicate or skipped rows for ${ranking}`);
+    }
+
+    // /works/tags search + limit clamping
+    const filteredTags = await invokeRoute(listTags, { search: '赛博朋克专属', limit: 0 });
+    assert.equal(filteredTags.status, 200);
+    assert.equal(filteredTags.body.tags.length, 1);
+    assert.equal(filteredTags.body.tags[0].tag, uniqueTag);
+});
+
+test('character-card-parser write strips stale zTXt/iTXt chunks, readPixelOnlyPngFromFile repairs missing IEND after IDAT, and installMods/worldinfo/DiskCache enforce safe bounds', async () => {
+    const zlib = await import('node:zlib');
+    const { read, write } = await import('../src/character-card-parser.js');
+    const { PNG_SIGNATURE, readPixelOnlyPngFromFile } = await import('../src/aibar-png-chunks.js');
+    const { diskCache } = await import('../src/endpoints/characters.js');
+    const { router: worldInfoRouter } = await import('../src/endpoints/worldinfo.js');
+    const { installMods } = await import('../src/aibar-community-shared.js');
+
+    // 1. write() strips stale zTXt and iTXt ccv3/chara chunks
+    const basePng = fs.readFileSync(path.resolve('default/content/default_Seraphina.png'));
+    const makeChunk = (type, data) => {
+        const len = Buffer.allocUnsafe(4);
+        len.writeUInt32BE(data.length, 0);
+        const typeBuf = Buffer.from(type, 'ascii');
+        const crc = Buffer.allocUnsafe(4);
+        crc.writeUInt32BE(zlib.crc32(data, zlib.crc32(typeBuf)) >>> 0, 0);
+        return Buffer.concat([len, typeBuf, data, crc]);
+    };
+    const staleCard = { spec: 'chara_card_v3', spec_version: '3.0', data: { name: 'StaleZtxtCard', description: 'old' } };
+    const staleBase64 = Buffer.from(JSON.stringify(staleCard), 'utf8').toString('base64');
+    const ztxtCcv3 = makeChunk('zTXt', Buffer.concat([
+        Buffer.from('ccv3\0\0', 'latin1'),
+        zlib.deflateSync(Buffer.from(staleBase64, 'latin1')),
+    ]));
+    const itxtChara = makeChunk('iTXt', Buffer.concat([
+        Buffer.from('chara\0\0\0\0\0', 'latin1'),
+        Buffer.from(staleBase64, 'utf8'),
+    ]));
+    // Splice zTXt and iTXt right before IEND (last 12 bytes of basePng)
+    const iendOffset = basePng.length - 12;
+    const pngWithZtxtItxt = Buffer.concat([basePng.subarray(0, iendOffset), ztxtCcv3, itxtChara, basePng.subarray(iendOffset)]);
+    const freshCard = { spec: 'chara_card_v2', spec_version: '2.0', data: { name: 'FreshWrittenCard', description: 'updated' } };
+    const rewritten = write(pngWithZtxtItxt, JSON.stringify(freshCard));
+    assert.equal(JSON.parse(read(rewritten)).data.name, 'FreshWrittenCard');
+
+    // 2. readPixelOnlyPngFromFile appends synthetic IEND when truncated after IDAT before IEND
+    const truncatedAfterIdat = Buffer.concat([
+        rewritten.subarray(0, rewritten.indexOf(Buffer.from('tEXt')) - 4),
+        Buffer.from([0x00, 0x99, 0x99, 0x99, 0x74, 0x45, 0x58, 0x74, 0x63, 0x68]), // truncated huge tEXt header without IEND
+    ]);
+    const truncatedPath = path.join(testRoot, 'truncated-after-idat.png');
+    fs.writeFileSync(truncatedPath, truncatedAfterIdat);
+    const repairedPixels = await readPixelOnlyPngFromFile(truncatedPath);
+    assert.equal(repairedPixels.subarray(0, 8).equals(PNG_SIGNATURE), true);
+    assert.equal(repairedPixels.subarray(-8, -4).toString('latin1'), 'IEND');
+    assert.ok(repairedPixels.length < rewritten.length);
+
+    // 3. worldinfo /delete returns 404 for missing world instead of throwing 500, and /list serves stat-cached items
+    const deleteWorld = getRouteHandler(worldInfoRouter, '/delete');
+    const listWorld = getRouteHandler(worldInfoRouter, '/list');
+    const missingDelete = await invokeRoute(deleteWorld, { name: 'non-existent-world-404' });
+    assert.equal(missingDelete.status, 404);
+    const listedWorlds = await invokeRoute(listWorld, {});
+    assert.equal(listedWorlds.status, 200);
+    assert.equal(listedWorlds.body.some(w => w.file_id === 'valid-world'), true);
+
+    // 4. installMods enforces 300 custom MOD upper bound cleanly with 400 CommunityPublishError
+    const modCapRoot = fs.mkdtempSync(path.join(testRoot, 'mod-cap-'));
+    fs.writeFileSync(path.join(modCapRoot, 'settings.json'), JSON.stringify({
+        aibar: {
+            simple_ui_mods: Array.from({ length: 300 }, (_, idx) => ({
+                id: `mod-${idx}`,
+                name: `Mod ${idx}`,
+                description: '',
+                content: `rule ${idx}`,
+                position: 'system_append',
+                enabled: false,
+                builtin: false,
+            })),
+        },
+    }));
+    assert.throws(
+        () => installMods(
+            { user: { profile: { handle: 'mod-cap-user' }, directories: { root: modCapRoot } } },
+            [{ id: 'mod-301', name: 'Overflow', description: '', content: 'overflow rule', position: 'system_append' }],
+        ),
+        (err) => err?.status === 400 && /上限/.test(err.message),
+    );
+
+    // 5. DiskCache.verify unlinks stale 64-hex cache files
+    const cacheInstance = await diskCache.instance();
+    assert.ok(cacheInstance);
+    fs.mkdirSync(diskCache.cachePath, { recursive: true });
+    const staleHex = 'a'.repeat(64);
+    const staleCacheFile = path.join(diskCache.cachePath, staleHex);
+    fs.writeFileSync(staleCacheFile, '{}');
+    await diskCache.verify([directories]);
+    assert.equal(fs.existsSync(staleCacheFile), false);
+
+    // 6. /st-compat/ single-card fast boot check in public/script.js
+    const clientScript = fs.readFileSync(path.resolve('public/script.js'), 'utf8');
+    assert.match(clientScript, /fetch\('\/api\/characters\/get'/);
+    assert.match(clientScript, /characters\.splice\(0, characters\.length, sanitizedCard\)/);
+});
+
+test('AIBAR library sidecar supports character card local version snapshots (create/list/restore/delete with >10 auto-pruning) and embedded worldbook extraction', async () => {
+    const { read, write } = await import('../src/character-card-parser.js');
+    const { router: worldInfoRouter } = await import('../src/endpoints/worldinfo.js');
+    const createSnapshot = getRouteHandler(aibarRouter, '/characters/snapshots/create');
+    const listSnapshots = getRouteHandler(aibarRouter, '/characters/snapshots/list');
+    const restoreSnapshot = getRouteHandler(aibarRouter, '/characters/snapshots/restore');
+    const deleteSnapshot = getRouteHandler(aibarRouter, '/characters/snapshots/delete');
+    const extractWorldbook = getRouteHandler(aibarRouter, '/characters/extract-worldbook');
+    const listWorld = getRouteHandler(worldInfoRouter, '/list');
+    const allCharacters = getRouteHandler(charactersRouter, '/all');
+
+    const root = fs.mkdtempSync(path.join(testRoot, 'library-sidecar-'));
+    const userDirs = {
+        root,
+        characters: path.join(root, 'characters'),
+        chats: path.join(root, 'chats'),
+        thumbnailsAvatar: path.join(root, 'thumbnails', 'avatar'),
+        worlds: path.join(root, 'worlds'),
+    };
+    for (const dir of Object.values(userDirs)) fs.mkdirSync(dir, { recursive: true });
+    const profile = { handle: 'studio-user', name: 'Studio User', admin: false };
+    const basePng = fs.readFileSync(path.resolve('default/content/default_Seraphina.png'));
+
+    const studioCard = (versionTag) => ({
+        spec: 'chara_card_v2',
+        spec_version: '2.0',
+        data: {
+            name: 'StudioHero',
+            description: `Description ${versionTag}`,
+            personality: 'brave',
+            scenario: 'academy',
+            first_mes: `Opening ${versionTag}`,
+            mes_example: '',
+            tags: ['studio'],
+            character_book: {
+                name: 'StudioLorebook',
+                entries: [
+                    {
+                        id: 0,
+                        keys: ['学院', '秘境'],
+                        secondary_keys: ['钥匙'],
+                        comment: '核心设定',
+                        content: '学院地下藏着古代星盘。',
+                        constant: false,
+                        selective: true,
+                        insertion_order: 90,
+                        enabled: true,
+                        position: 'before_char',
+                    },
+                    {
+                        id: 1,
+                        keys: ['导师'],
+                        comment: '人物档案',
+                        content: '导师曾是初代探索者。',
+                        constant: true,
+                        insertion_order: 110,
+                        enabled: false,
+                        position: 'after_char',
+                    },
+                ],
+            },
+            extensions: { fav: true },
+        },
+    });
+
+    const avatar = 'StudioHero.png';
+    const cardPath = path.join(userDirs.characters, avatar);
+    fs.writeFileSync(cardPath, write(basePng, JSON.stringify(studioCard('v1'))));
+
+    // Create 12 snapshots; v2 is saved at index 1, v3..v12 follow -> oldest 2 (v1, v2) get auto-pruned so max 10 remain!
+    const createdIds = [];
+    for (let i = 1; i <= 12; i += 1) {
+        fs.writeFileSync(cardPath, write(basePng, JSON.stringify(studioCard(`v${i}`))));
+        const snapRes = await invokeRoute(createSnapshot, { avatar, label: `快照-${i}` }, profile, { userDirectories: userDirs });
+        assert.equal(snapRes.status, 200);
+        assert.equal(snapRes.body.snapshot.label, `快照-${i}`);
+        createdIds.push(snapRes.body.snapshot.id);
+    }
+
+    const listed = await invokeRoute(listSnapshots, { avatar }, profile, { userDirectories: userDirs });
+    assert.equal(listed.status, 200);
+    assert.equal(listed.body.snapshots.length, 10);
+    // Newest first: 快照-12 down to 快照-3
+    assert.equal(listed.body.snapshots[0].label, '快照-12');
+    assert.equal(listed.body.snapshots[9].label, '快照-3');
+    assert.equal(listed.body.snapshots[0].cardJson, undefined, 'list must omit raw cardJson payload');
+
+    // Mutate card to broken/edited description, warm summary cache, then restore 快照-5
+    fs.writeFileSync(cardPath, write(basePng, JSON.stringify(studioCard('corrupted-edit'))));
+    await invokeRoute(allCharacters, { format: 'aibar-summary' }, profile, { userDirectories: userDirs });
+
+    const targetSnapshotId = createdIds[4]; // 快照-5
+    const restored = await invokeRoute(restoreSnapshot, { avatar, id: targetSnapshotId }, profile, { userDirectories: userDirs });
+    assert.equal(restored.status, 200);
+    assert.equal(restored.body.restored, true);
+    assert.equal(restored.body.snapshot.label, '快照-5');
+
+    const diskCardAfterRestore = JSON.parse(read(fs.readFileSync(cardPath)));
+    assert.equal(diskCardAfterRestore.data.description, 'Description v5');
+    const summaryAfterRestore = await invokeRoute(allCharacters, { format: 'aibar-summary' }, profile, { userDirectories: userDirs });
+    assert.equal(summaryAfterRestore.body[0].description, 'Description v5');
+
+    // Delete snapshot
+    const deleted = await invokeRoute(deleteSnapshot, { avatar, id: targetSnapshotId }, profile, { userDirectories: userDirs });
+    assert.equal(deleted.status, 200);
+    assert.equal(deleted.body.ok, true);
+    const deleteAgain = await invokeRoute(deleteSnapshot, { avatar, id: targetSnapshotId }, profile, { userDirectories: userDirs });
+    assert.equal(deleteAgain.status, 404);
+
+    // Extract embedded character_book to standalone global worldbook
+    await invokeRoute(listWorld, {}, profile, { userDirectories: userDirs }); // warm worldinfo cache first
+    const extracted1 = await invokeRoute(extractWorldbook, { avatar }, profile, { userDirectories: userDirs });
+    assert.equal(extracted1.status, 200);
+    assert.equal(extracted1.body.entryCount, 2);
+    assert.equal(extracted1.body.worldName, 'StudioLorebook-世界书');
+
+    const worldJson = JSON.parse(fs.readFileSync(path.join(userDirs.worlds, `${extracted1.body.worldName}.json`), 'utf8'));
+    assert.deepEqual(worldJson.entries['0'].key, ['学院', '秘境']);
+    assert.deepEqual(worldJson.entries['0'].keysecondary, ['钥匙']);
+    assert.equal(worldJson.entries['0'].position, 0);
+    assert.equal(worldJson.entries['0'].disable, false);
+    assert.equal(worldJson.entries['1'].constant, true);
+    assert.equal(worldJson.entries['1'].position, 1);
+    assert.equal(worldJson.entries['1'].disable, true);
+
+    // Second extraction with colliding name generates unique worldName-2 and invalidates worldinfo list cache
+    const extracted2 = await invokeRoute(
+        extractWorldbook,
+        { avatar, worldName: extracted1.body.worldName },
+        profile,
+        { userDirectories: userDirs },
+    );
+    assert.equal(extracted2.status, 200);
+    assert.equal(extracted2.body.worldName, 'StudioLorebook-世界书-2');
+
+    const worldListAfter = await invokeRoute(listWorld, {}, profile, { userDirectories: userDirs });
+    assert.deepEqual(
+        worldListAfter.body.map(w => w.file_id).sort(),
+        ['StudioLorebook-世界书', 'StudioLorebook-世界书-2'],
+    );
 });
